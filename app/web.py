@@ -21,6 +21,7 @@ from . import db
 from .crypto import DATA_DIR
 from .fail2ban import apply_whitelist
 from .monitor import run_once
+from .port_inspect import inspect_ports
 
 SECRET_FILE = DATA_DIR / "web_secret.key"
 CHECKBOX_KEYS = {"write_port", "simulate", "mail_enabled"}
@@ -149,9 +150,11 @@ def config():
                 flash(f"配置已保存，但白名单文件未写入：{result['detail']}", "error")
         return redirect(url_for("config"))
 
+    settings = db.get_all_settings()
     return render_template(
         "config.html",
-        s=db.get_all_settings(),
+        s=settings,
+        ports=inspect_ports(settings),
         state={
             "last_ip": db.get_state("last_ip", "尚未同步"),
             "last_check": db.get_state("last_check", "尚未检查"),

@@ -58,12 +58,22 @@
     <input type="text" id="jail_config_path" name="jail_config_path" value="{{ s.jail_config_path }}">
     <div class="hint">必须为绝对路径。该文件由程序自动生成，内容为 ignoreip 覆盖，重启后依然生效。</div>
   </div>
+  <div class="panel">
+    <div style="font-weight:700;margin-bottom:8px;">端口现状探测（jail: {{ ports.jail }}）</div>
+    <div><span class="k">sshd 实际监听端口</span><span class="v" style="color:#c0392b;">{{ ports.sshd_port or '未探测到' }}</span> <span class="hint" style="display:inline;">来源：{{ ports.sshd_source }}</span></div>
+    <div><span class="k">fail2ban 默认端口</span><span class="v">{{ ports.f2b_default or '未探测到' }}</span> <span class="hint" style="display:inline;">（jail.conf）</span></div>
+    <div><span class="k">fail2ban 当前生效端口</span><span class="v">{{ ports.f2b_effective or '未探测到' }}</span> <span class="hint" style="display:inline;">来源：{{ ports.f2b_source or '无' }}</span></div>
+    {% if ports.f2b_details %}
+    <div class="hint" style="margin-top:6px;">逐文件配置：{% for item in ports.f2b_details %}<code>{{ item.file }}={{ item.port }}</code> {% endfor %}</div>
+    {% endif %}
+    <div class="advice {{ ports.advice.level }}"><b>建议：</b>{{ ports.advice.text }}</div>
+  </div>
   <div class="row">
-    <div class="field"><label for="ssh_port">SSH 端口（可选）</label><input type="text" id="ssh_port" name="ssh_port" value="{{ s.ssh_port }}"></div>
+    <div class="field"><label for="ssh_port">SSH 端口（仅用于 fail2ban 封禁，可选）</label><input type="text" id="ssh_port" name="ssh_port" value="{{ s.ssh_port }}" placeholder="{{ ports.sshd_port or '留空表示不覆盖' }}"></div>
     <div class="field">
       <label>&nbsp;</label>
       <label class="checkbox"><input type="checkbox" name="write_port" value="1" {% if s.write_port == '1' %}checked{% endif %}> 将 SSH 端口写入 jail 配置</label>
-      <div class="hint">如已在 jail.local 配置 port，请勿勾选，以免覆盖。</div>
+      <div class="hint">它不会改变 sshd 监听端口（那由 sshd_config 决定）。如已在 sshd.local / jail.local 配过 port，请勿勾选，以免覆盖。</div>
     </div>
   </div>
   <label class="checkbox"><input type="checkbox" name="simulate" value="1" {% if s.simulate == '1' %}checked{% endif %}> 模拟模式（不写 fail2ban 配置、不执行命令，仅用于测试）</label>

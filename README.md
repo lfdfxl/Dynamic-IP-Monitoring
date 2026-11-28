@@ -37,7 +37,8 @@ python3 -m venv .venv
 - 已安装并启动 fail2ban，SSH jail 已启用。用 `fail2ban-client status` 确认 jail 名称（默认 `sshd`）。
 - 程序需要写 `/etc/fail2ban/jail.d/` 并执行 `fail2ban-client`，因此以 root 运行。
 - 生成的文件为覆盖配置，其中 `ignoreip` 会覆盖 `jail.conf` / `jail.local` 中的同名项；程序已自动保留 `127.0.0.1/8` 与 `::1/128`。
-- 若 SSH 端口已在 `jail.local` 配置过 `port`，不要在页面勾选「将 SSH 端口写入 jail 配置」，以免覆盖。
+- 页面「2. fail2ban 白名单」顶部有**端口现状探测**面板：自动显示 sshd 实际监听端口、fail2ban 默认端口（`jail.conf`）、当前生效端口及其来源文件，并直接给出「是否需要填写 SSH 端口」的建议。按建议操作即可，通常无需修改。
+- 该「SSH 端口」字段只决定 fail2ban 封禁哪个端口，不会改变 sshd 自身的监听端口（后者由 `sshd_config` 决定）。若已在 `sshd.local` / `jail.local` 配过 `port`，不要勾选「将 SSH 端口写入 jail 配置」，以免覆盖。
 
 ## 三、首次使用
 
