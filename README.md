@@ -1,37 +1,26 @@
 # 动态 IP 白名单监测
 
-监测 DDNS 域名，公网 IP 变化时更新 fail2ban 的 SSH 白名单并邮件通知。配置页只绑定 `127.0.0.1`。
+家里宽带的公网 IP 会变，云服务器的 SSH 白名单得跟着变。这个程序盯着一个 DDNS 域名，发现 IP 换了就自动更新 fail2ban 的白名单，再发一封邮件告诉你。
+
+配置页只监听 `127.0.0.1`，外面访问不到。
 
 ## 功能
 
-- 每 5 分钟（可配）解析 DDNS 域名或 DNSPod A 记录
-- IP 变化后重写 fail2ban `ignoreip`：保留固定 IP，替换动态 IP，reload jail
-- 邮件通知新旧 IP、域名、时间、更新结果
-- 本地 Web 配置页，首次访问创建管理员
-- 密码 PBKDF2 加盐哈希；授权码、Token Fernet 加密存 SQLite
+- 每 5 分钟解析一次 DDNS 域名，也可以直接读 DNSPod 的 A 记录
+- IP 变了就重写 fail2ban 的覆盖配置，保留固定 IP、换掉旧的家庭 IP，然后 reload
+- 邮件里写明新旧 IP、域名、检测时间和更新结果
+- 配置页可以改域名、邮箱、白名单这些参数，不用动代码
+- 管理员密码加盐哈希，授权码和 Token 加密后存 SQLite
 
-只管白名单。封禁规则（`maxretry`、`bantime` 等）自行配置。
+程序只管白名单。`maxretry`、`bantime` 这类封禁规则得自己在 fail2ban 里配好。
 
-## 组成
+## 怎么工作的
 
-| 文件 | 作用 |
-| --- | --- |
-| `app/ddns.py` | DDNS / DNSPod 解析 |
-| `app/fail2ban.py` | 白名单生成与 reload |
-| `app/port_inspect.py` | 端口探测 |
-| `app/mailer.py` | 邮件发送 |
-| `app/monitor.py` | 监测主逻辑 |
-| `app/db.py` | SQLite 存储 |
-| `app/crypto.py` / `app/auth.py` | 加密与密码哈希 |
-| `app/web.py` / `app/templates/` | 配置页 |
-| `run_monitor.py` / `run_web.py` | 入口 |
-| `deploy/` | 部署与卸载脚本 |
-| `scripts/` | 隐私检测脚本 |
-| `data/` | 运行时数据库与密钥 |
+`app/ddns.py` 查域名的 A 记录，dnspython 查不到就退回系统解析。`app/fail2ban.py` 把本机回环、固定 IP 和当前动态 IP 写进 jail 覆盖配置，执行 reload 生效。旧 IP 随整份配置重写而移除，服务器重启后也还在。`app/mailer.py` 负责发信。`run_monitor.py` 既能常驻循环，也能单轮跑一次给 crontab 用。
 
 ## 安装
 
-Python 3.9+。
+需要 Python 3.9 以上。以 `/opt/dynamic-ip-monitor` 为例：
 
 ```bash
 sudo mkdir -p /opt/dynamic-ip-monitor
@@ -41,66 +30,68 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-## 前提
+## fail2ban 的配置
 
-- fail2ban 已装，SSH jail 已启用（`fail2ban-client status`，默认 `sshd`）
-- root 运行：写 `/etc/fail2ban/jail.d/`、调 `fail2ban-client`
-- 生成的覆盖配置里 `ignoreip` 会盖掉其它配置；`127.0.0.1/8` 和 `::1/128` 自动保留
-- 配置页顶部有端口探测面板；「SSH 端口」字段只影响 fail2ban 封禁端口，留空即可
+服务器上要装好 fail2ban，SSH jail 已经启用。用 `fail2ban-client status` 看一下 jail 名字，默认是 `sshd`。
+
+程序以 root 运行，因为要写 `/etc/fail2ban/jail.d/`。生成的覆盖配置里 `ignoreip` 会盖掉别处的同名项，`127.0.0.1/8` 和 `::1/128` 会自动保留。
+
+配置页顶部有端口探测面板，列出 sshd 实际监听端口、fail2ban 默认端口和当前生效端口，按提示判断要不要填「SSH 端口」。那个字段只决定 fail2ban 封哪个端口，跟 sshd 自己监听哪个端口无关，一般留空就行。
 
 ## 部署
 
+在服务器项目目录里执行：
+
 ```bash
-sudo bash deploy/install.sh          # systemd，默认
-sudo bash deploy/install.sh --lite   # crontab + 按需 Web
-bash deploy/install.sh --dry-run     # 预览
+sudo bash deploy/install.sh          # systemd 守护，默认
+sudo bash deploy/install.sh --lite   # crontab 定时，Web 按需启动
+bash deploy/install.sh --dry-run     # 只预览，不改系统
 sudo bash deploy/uninstall.sh        # 卸载，保留数据
 ```
 
-`--dir <路径>` 改安装目录。两种调度互斥。
+脚本会建虚拟环境、装依赖、初始化数据库、装好服务并启动。默认装在 `/opt/dynamic-ip-monitor`，用 `--dir` 可以改。systemd 和 crontab 两种调度互斥，脚本会自动停掉另一种。
 
-systemd：`systemctl status dynamic-ip-monitor`、`journalctl -u dynamic-ip-monitor -f`。
-lite：`tail -f /opt/dynamic-ip-monitor/data/cron.log`、`/opt/dynamic-ip-monitor/web.sh`。
+systemd 方式看状态用 `systemctl status dynamic-ip-monitor`，看日志用 `journalctl -u dynamic-ip-monitor -f`。轻量模式看 `tail -f /opt/dynamic-ip-monitor/data/cron.log`，要配置时执行 `/opt/dynamic-ip-monitor/web.sh`，用完 Ctrl+C。
 
-手动装：
+想手动装，把 `deploy/` 里的两个 service 文件复制到 `/etc/systemd/system/`，再执行 `systemctl daemon-reload` 和 `systemctl enable --now dynamic-ip-monitor dynamic-ip-monitor-web`。crontab 写法见 `deploy/crontab.example`。
 
-```bash
-sudo cp deploy/dynamic-ip-monitor.service /etc/systemd/system/
-sudo cp deploy/dynamic-ip-monitor-web.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now dynamic-ip-monitor dynamic-ip-monitor-web
-```
-
-crontab 见 `deploy/crontab.example`。
-
-访问配置页，在本机终端：
+打开配置页需要先建 SSH 隧道，在你自己电脑的终端执行：
 
 ```bash
 ssh -p <SSH端口> -L 10053:127.0.0.1:10053 root@<服务器IP>
 ```
 
-浏览器打开 `http://127.0.0.1:10053`。
+然后浏览器访问 `http://127.0.0.1:10053`。部署脚本结束时也会把这条命令打印出来。
 
-## 配置
+## 第一次配置
 
-1. 首次访问创建管理员，密码 ≥ 8 位
-2. 填 DDNS 域名、固定 IP 白名单、SMTP、收件邮箱
-3. 勾「模拟模式」→「立即执行一次监测」验证，通过后取消
+打开页面后按提示创建管理员账号，密码至少 8 位。然后填上 DDNS 域名、固定 IP 白名单、SMTP 信息和收件邮箱。
 
-QQ 邮箱：`smtp.qq.com`、465、SSL/TLS、授权码（非登录密码）。
+建议先勾上「模拟模式」，点一次「立即执行一次监测」，确认解析和邮件都正常，再取消模拟模式。
 
-## 数据
+QQ 邮箱在「设置 → 账户 → POP3/SMTP 服务」里开启服务并生成授权码。配置页填 `smtp.qq.com`、端口 `465`、SSL/TLS，授权码填生成的那串，不是邮箱登录密码。
 
-- 密码 PBKDF2-SHA256 200000 轮；配置项 Fernet 加密存 `data/monitor.db`
-- `data/secret.key`、`data/web_secret.key` 权限 600
-- 备份含 `data/`；密钥丢失则无法解密
-- Web 固定绑定 `127.0.0.1`
+## 数据安全
+
+管理员密码用 PBKDF2-HMAC-SHA256 加盐哈希。配置项（授权码、Token 等）用 Fernet 加密后写进 `data/monitor.db`，密钥在 `data/secret.key`，权限 600。Web 会话密钥 `data/web_secret.key` 也是随机生成、权限 600。
+
+备份时把 `data/` 一起带上，密钥丢了里面的配置就解不开了。Web 服务固定绑 `127.0.0.1`，别改成 `0.0.0.0`。
 
 ## 注意
 
-- DDNS 更新有延迟；程序在解析到新 IP 后才更新
-- `fail2ban-client` 不可用时会写配置但不 reload，日志出 WARNING
-- 固定 IP 填错可能封掉合法 IP
+- DDNS 记录更新有延迟，取决于路由器的刷新周期，程序只能在解析到新 IP 之后才更新白名单
+- fail2ban-client 找不到时程序会写配置但没法 reload，日志里会有 WARNING
+- 固定 IP 白名单填错可能导致合法 IP 被封
+
+## 目录
+
+```
+app/            源码：解析、白名单、邮件、监测、加密、数据库、Web
+app/templates/  页面模板
+deploy/         部署与卸载脚本
+scripts/        隐私检测脚本
+data/           运行时生成的数据库和密钥
+```
 
 ## 协议
 
