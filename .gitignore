@@ -1,0 +1,26 @@
+# 运行时数据、数据库与密钥（绝对不要提交）
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.key
+*.log
+.env
+.env.*
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# 编辑器与本地工具数据
+.workbuddy/
+.idea/
+.vscode/
+.DS_Store

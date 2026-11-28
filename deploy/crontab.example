@@ -1,0 +1,3 @@
+# 动态 IP 监测：每 5 分钟执行一轮（与 systemd 守护模式二选一，不要同时启用）
+# 按实际部署路径修改：
+*/5 * * * * cd /opt/dynamic-ip-monitor && /opt/dynamic-ip-monitor/.venv/bin/python run_monitor.py --once >> /opt/dynamic-ip-monitor/data/cron.log 2>&1

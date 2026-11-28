@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block title %}配置 - 动态IP监测{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>运行状态</h2>
+  <table>
+    <tr><th style="width:150px;">当前公网 IP</th><td><b style="color:#c0392b;">{{ state.last_ip }}</b></td></tr>
+    <tr><th>最近一次检查</th><td>{{ state.last_check }}</td></tr>
+    <tr><th>最近一次变更</th><td>{{ state.last_ip_change }}</td></tr>
+    <tr><th>当前白名单</th><td><pre>{{ state.current_ignore or '尚未生成' }}</pre></td></tr>
+  </table>
+</div>
+
+<form method="post">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+<div class="card">
+  <h2>1. DDNS 与 IP 来源</h2>
+  <div class="field">
+    <label for="ip_source">IP 获取方式</label>
+    <select name="ip_source" id="ip_source">
+      <option value="dns" {% if s.ip_source == 'dns' %}selected{% endif %}>系统 DNS 解析 DDNS 域名（默认）</option>
+      <option value="dnspod" {% if s.ip_source == 'dnspod' %}selected{% endif %}>DNSPod API 直读 A 记录（绕开缓存）</option>
+    </select>
+    <div class="hint">家庭路由器配置 DDNS 后，两种方式都能拿到公网 IP；DNS 解析受缓存影响时改用 DNSPod API。</div>
+  </div>
+  <div class="field">
+    <label for="ddns_host">DDNS 域名</label>
+    <input type="text" id="ddns_host" name="ddns_host" value="{{ s.ddns_host }}" placeholder="例如 home.example.com">
+    <div class="hint">填写路由器 DDNS 提供的完整域名，不要带 http://。</div>
+  </div>
+  <div id="dnspod-box">
+    <div class="row">
+      <div class="field"><label for="dnspod_id">DNSPod ID / Token ID</label><input type="text" id="dnspod_id" name="dnspod_id" value="{{ s.dnspod_id }}"></div>
+      <div class="field"><label for="dnspod_token">DNSPod Token</label><input type="password" id="dnspod_token" name="dnspod_token" value="{{ s.dnspod_token }}" autocomplete="off"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label for="dnspod_domain">主域名</label><input type="text" id="dnspod_domain" name="dnspod_domain" value="{{ s.dnspod_domain }}" placeholder="example.com"></div>
+      <div class="field"><label for="dnspod_subdomain">子域名</label><input type="text" id="dnspod_subdomain" name="dnspod_subdomain" value="{{ s.dnspod_subdomain }}" placeholder="home"></div>
+    </div>
+    <div class="hint">DNSPod 密钥加密存储在本地 SQLite。子域名不含主域名部分，例如 home.example.com 填 home。</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>2. fail2ban 白名单</h2>
+  <div class="field">
+    <label for="fixed_ips">固定 IP 白名单（单位等）</label>
+    <textarea id="fixed_ips" name="fixed_ips" placeholder="每行一个 IP 或 CIDR，例如&#10;192.0.2.1&#10;198.51.100.0/24">{{ s.fixed_ips }}</textarea>
+    <div class="hint">每行一个；程序会自动加入本机回环地址 127.0.0.1/8 与 ::1/128，并自动追加当前家庭宽带 IP。</div>
+  </div>
+  <div class="row">
+    <div class="field"><label for="jail_name">SSH jail 名称</label><input type="text" id="jail_name" name="jail_name" value="{{ s.jail_name }}"></div>
+    <div class="field"><label for="fail2ban_client">fail2ban-client 路径</label><input type="text" id="fail2ban_client" name="fail2ban_client" value="{{ s.fail2ban_client }}"></div>
+  </div>
+  <div class="field">
+    <label for="jail_config_path">jail 覆盖配置文件路径</label>
+    <input type="text" id="jail_config_path" name="jail_config_path" value="{{ s.jail_config_path }}">
+    <div class="hint">必须为绝对路径。该文件由程序自动生成，内容为 ignoreip 覆盖，重启后依然生效。</div>
+  </div>
+  <div class="row">
+    <div class="field"><label for="ssh_port">SSH 端口（可选）</label><input type="text" id="ssh_port" name="ssh_port" value="{{ s.ssh_port }}"></div>
+    <div class="field">
+      <label>&nbsp;</label>
+      <label class="checkbox"><input type="checkbox" name="write_port" value="1" {% if s.write_port == '1' %}checked{% endif %}> 将 SSH 端口写入 jail 配置</label>
+      <div class="hint">如已在 jail.local 配置 port，请勿勾选，以免覆盖。</div>
+    </div>
+  </div>
+  <label class="checkbox"><input type="checkbox" name="simulate" value="1" {% if s.simulate == '1' %}checked{% endif %}> 模拟模式（不写 fail2ban 配置、不执行命令，仅用于测试）</label>
+</div>
+
+<div class="card">
+  <h2>3. 邮件通知</h2>
+  <label class="checkbox"><input type="checkbox" name="mail_enabled" value="1" {% if s.mail_enabled == '1' %}checked{% endif %}> IP 变化时发送通知邮件</label>
+  <div class="row">
+    <div class="field"><label for="smtp_host">SMTP 服务器</label><input type="text" id="smtp_host" name="smtp_host" value="{{ s.smtp_host }}"></div>
+    <div class="field"><label for="smtp_port">SMTP 端口</label><input type="number" id="smtp_port" name="smtp_port" value="{{ s.smtp_port }}"></div>
+    <div class="field">
+      <label for="smtp_ssl">加密方式</label>
+      <select id="smtp_ssl" name="smtp_ssl">
+        <option value="1" {% if s.smtp_ssl == '1' %}selected{% endif %}>SSL/TLS（465，QQ邮箱推荐）</option>
+        <option value="0" {% if s.smtp_ssl == '0' %}selected{% endif %}>STARTTLS（587）</option>
+      </select>
+    </div>
+  </div>
+  <div class="row">
+    <div class="field"><label for="smtp_user">发件邮箱</label><input type="text" id="smtp_user" name="smtp_user" value="{{ s.smtp_user }}"></div>
+    <div class="field"><label for="smtp_password">邮箱授权码（非登录密码）</label><input type="password" id="smtp_password" name="smtp_password" value="{{ s.smtp_password }}" autocomplete="off"></div>
+  </div>
+  <div class="field">
+    <label for="mail_to">收件邮箱</label>
+    <textarea id="mail_to" name="mail_to" placeholder="多个邮箱用逗号或换行分隔">{{ s.mail_to }}</textarea>
+  </div>
+  <div class="hint">QQ 邮箱需在「设置 → 账户 → POP3/SMTP 服务」开启服务并生成授权码。授权码加密存储。</div>
+</div>
+
+<div class="card">
+  <h2>4. 运行参数</h2>
+  <div class="field">
+    <label for="interval_minutes">监测间隔（分钟）</label>
+    <input type="number" id="interval_minutes" name="interval_minutes" min="1" max="1440" value="{{ s.interval_minutes }}">
+    <div class="hint">守护模式生效；使用 crontab 部署时请以 crontab 频率为准。</div>
+  </div>
+  <button type="submit">保存配置</button>
+</div>
+</form>
+
+<div class="card">
+  <h2>手动触发</h2>
+  <form method="post" action="{{ url_for('check') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="checkbox"><input type="checkbox" name="force" value="1"> 强制刷新（即使 IP 未变化也重新应用白名单并发邮件）</label>
+    <button type="submit">立即执行一次监测</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>修改管理员密码</h2>
+  <form method="post" action="{{ url_for('password') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="row">
+      <div class="field"><label for="current_password">当前密码</label><input type="password" id="current_password" name="current_password" required></div>
+      <div class="field"><label for="new_password">新密码（至少 8 位）</label><input type="password" id="new_password" name="new_password" required></div>
+      <div class="field"><label for="confirm">确认新密码</label><input type="password" id="confirm" name="confirm" required></div>
+    </div>
+    <button type="submit">更新密码</button>
+  </form>
+</div>
+
+<script>
+(function () {
+  function toggle() {
+    var box = document.getElementById('dnspod-box');
+    var sel = document.getElementById('ip_source');
+    box.style.display = sel.value === 'dnspod' ? 'block' : 'none';
+  }
+  document.addEventListener('DOMContentLoaded', function () {
+    document.getElementById('ip_source').addEventListener('change', toggle);
+    toggle();
+  });
+})();
+</script>
+{% endblock %}

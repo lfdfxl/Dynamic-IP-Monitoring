@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}初始化管理员 - 动态IP监测{% endblock %}
+{% block content %}
+<div class="card center">
+  <h2>首次使用：创建管理员账号</h2>
+  <p class="muted">这是首次访问，请先设置管理员账号和密码。密码以加盐哈希方式保存，不会存储明文。</p>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="username">管理员账号</label>
+      <input type="text" id="username" name="username" value="{{ request.form.get('username','') }}" required autocomplete="username">
+    </div>
+    <div class="field">
+      <label for="password">密码（至少 8 位）</label>
+      <input type="password" id="password" name="password" required autocomplete="new-password">
+    </div>
+    <div class="field">
+      <label for="confirm">确认密码</label>
+      <input type="password" id="confirm" name="confirm" required autocomplete="new-password">
+    </div>
+    <button type="submit">创建管理员</button>
+  </form>
+</div>
+{% endblock %}

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}登录 - 动态IP监测{% endblock %}
+{% block content %}
+<div class="card center">
+  <h2>管理员登录</h2>
+  {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="username">账号</label>
+      <input type="text" id="username" name="username" value="{{ request.form.get('username','') }}" required autocomplete="username">
+    </div>
+    <div class="field">
+      <label for="password">密码</label>
+      <input type="password" id="password" name="password" required autocomplete="current-password">
+    </div>
+    <button type="submit">登录</button>
+  </form>
+  <p class="hint">本服务仅监听 127.0.0.1，不对外网开放。</p>
+</div>
+{% endblock %}

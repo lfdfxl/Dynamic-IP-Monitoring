@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}运行日志 - 动态IP监测{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>运行日志（最新在前，最多 200 条）</h2>
+  <table>
+    <thead><tr><th style="width:170px;">时间</th><th style="width:80px;">级别</th><th>内容</th></tr></thead>
+    <tbody>
+      {% for item in logs %}
+      <tr>
+        <td>{{ item.ts }}</td>
+        <td><span class="tag" {% if item.level == 'ERROR' %}style="background:#fef2f2;color:#dc2626;"{% elif item.level == 'WARNING' %}style="background:#fffbeb;color:#b45309;"{% endif %}>{{ item.level }}</span></td>
+        <td>{{ item.message }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3" class="muted">暂无日志</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<div class="card">
+  <form method="post" action="{{ url_for('logs') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" name="action" value="clear" class="danger">清空日志</button>
+    <a class="btn secondary" href="{{ url_for('config') }}">返回配置</a>
+  </form>
+</div>
+{% endblock %}

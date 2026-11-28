@@ -1,0 +1,17 @@
+[Unit]
+Description=Dynamic IP Monitor - DDNS fail2ban whitelist updater
+After=network-online.target fail2ban.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/dynamic-ip-monitor
+ExecStart=/opt/dynamic-ip-monitor/.venv/bin/python /opt/dynamic-ip-monitor/run_monitor.py
+Restart=always
+RestartSec=30
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

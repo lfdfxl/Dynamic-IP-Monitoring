@@ -1,0 +1,16 @@
+[Unit]
+Description=Dynamic IP Monitor - local config page (127.0.0.1 only)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/dynamic-ip-monitor
+ExecStart=/opt/dynamic-ip-monitor/.venv/bin/python /opt/dynamic-ip-monitor/run_web.py --port 10053
+Restart=always
+RestartSec=10
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,128 @@
+"""fail2ban 白名单管理：生成 jail.d/*.local 覆盖配置并 reload 使其生效。"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+# 覆盖配置后必须保留的本地回环地址，避免误伤本机连接
+BASE_IGNORE = ["127.0.0.1/8", "::1/128"]
+
+
+def parse_ip_list(text: str) -> list[str]:
+    """解析 IP / CIDR 列表（每行一个，兼容逗号、分号分隔），去重保序。"""
+    result: list[str] = []
+    seen: set[str] = set()
+    for line in text.replace(",", "\n").replace(";", "\n").splitlines():
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        try:
+            normalized = str(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
+def build_ignore_list(fixed_ips_text: str, dynamic_ip: str | None) -> list[str]:
+    items = list(BASE_IGNORE) + parse_ip_list(fixed_ips_text)
+    seen = set(items)
+    if dynamic_ip:
+        try:
+            normalized = str(ipaddress.ip_address(dynamic_ip.strip()))
+            if normalized not in seen:
+                items.append(normalized)
+        except ValueError:
+            pass
+    return items
+
+
+def render_jail_config(jail_name: str, ignore_ips: list[str], ssh_port: str = "", write_port: bool = False) -> str:
+    lines = [
+        "# 由 Dynamic IP Monitor 自动生成，请勿手动编辑。",
+        f"[{jail_name}]",
+    ]
+    if write_port and ssh_port.strip():
+        lines.append(f"port = {ssh_port.strip()}")
+    lines.append("ignoreip = " + " ".join(ignore_ips))
+    return "\n".join(lines) + "\n"
+
+
+def apply_whitelist(settings: dict[str, str], dynamic_ip: str | None) -> dict[str, object]:
+    """将「固定IP + 当前动态IP」写入 jail 覆盖配置，并 reload 生效。
+
+    返回字典：ok(文件写入成功) / reloaded / simulated / detail / ips / config_path。
+    """
+    ignore_ips = build_ignore_list(settings.get("fixed_ips", ""), dynamic_ip)
+    jail_name = (settings.get("jail_name") or "sshd").strip() or "sshd"
+    config_path = Path((settings.get("jail_config_path") or "").strip())
+    simulate = settings.get("simulate") == "1"
+
+    result: dict[str, object] = {
+        "ok": False,
+        "reloaded": False,
+        "simulated": simulate,
+        "detail": "",
+        "ips": ignore_ips,
+        "config_path": str(config_path),
+    }
+
+    if simulate:
+        result["ok"] = True
+        result["reloaded"] = True
+        result["detail"] = f"模拟模式：白名单共 {len(ignore_ips)} 条，未写文件、未执行命令"
+        return result
+
+    if not config_path.is_absolute():
+        result["detail"] = "jail 配置路径必须为绝对路径"
+        return result
+
+    content = render_jail_config(
+        jail_name,
+        ignore_ips,
+        settings.get("ssh_port", ""),
+        settings.get("write_port") == "1",
+    )
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = config_path.with_name(config_path.name + ".tmp")
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, config_path)
+        try:
+            os.chmod(config_path, 0o644)
+        except OSError:
+            pass
+    except Exception as exc:
+        result["detail"] = f"写入 jail 配置失败: {exc}"
+        return result
+    result["ok"] = True
+
+    client = (settings.get("fail2ban_client") or "fail2ban-client").strip() or "fail2ban-client"
+    if shutil.which(client) is None and not Path(client).is_file():
+        result["detail"] = (
+            f"白名单已写入 {config_path}，但未找到 {client} 未能 reload"
+            "（fail2ban 下次启动后生效）"
+        )
+        return result
+
+    try:
+        proc = subprocess.run(
+            [client, "reload", jail_name],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            result["reloaded"] = True
+            result["detail"] = f"已更新 {len(ignore_ips)} 条白名单并 reload jail [{jail_name}]"
+        else:
+            message = (proc.stderr or proc.stdout or "").strip()
+            result["detail"] = f"白名单已写入但 reload 失败: {message}"
+    except Exception as exc:
+        result["detail"] = f"白名单已写入但 reload 异常: {exc}"
+    return result
