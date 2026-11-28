@@ -79,7 +79,7 @@ sudo bash deploy/uninstall.sh
 
 ### 部署后常用命令
 
-- **systemd 模式**：`systemctl status dynamic-ip-monitor`、`journalctl -u dynamic-ip-monitor -f`；配置页面 `http://127.0.0.1:10053`（用 SSH 隧道访问，见「三、首次使用」）。
+- **systemd 模式**：`systemctl status dynamic-ip-monitor`、`journalctl -u dynamic-ip-monitor -f`；配置页面在你自己电脑执行 `ssh -p <你的SSH端口> -L 10053:127.0.0.1:10053 root@<服务器公网IP>`，再打开 `http://127.0.0.1:10053`（部署脚本结束时也会直接打印这条命令）。
 - **轻量模式**：日志 `tail -f /opt/dynamic-ip-monitor/data/cron.log`；需要配置时执行 `/opt/dynamic-ip-monitor/web.sh`，用完 Ctrl+C 退出。
 
 两种模式互斥，脚本会自动停用另一种，避免重复执行。

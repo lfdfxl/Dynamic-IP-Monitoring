@@ -56,7 +56,16 @@ fi
 
 # 1. 复制源码（排除运行时数据、密钥、虚拟环境与缓存）
 log "步骤 1/5：复制源码"
-if [[ $DRY_RUN -eq 1 ]]; then
+if [[ "$SRC_DIR" == "$INSTALL_DIR" ]]; then
+  # 直接在安装目录运行时无需自我复制，否则 tar 会因目录变化报错
+  log "源码目录与安装目录相同，跳过复制"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    echo "[DRY-RUN] 将 deploy/web.sh 复制为 $INSTALL_DIR/web.sh 并设为可执行"
+  else
+    cp "$INSTALL_DIR/deploy/web.sh" "$INSTALL_DIR/web.sh"
+    chmod +x "$INSTALL_DIR/web.sh"
+  fi
+elif [[ $DRY_RUN -eq 1 ]]; then
   echo "[DRY-RUN] 复制源码到 $INSTALL_DIR（排除 .venv / data / .workbuddy / __pycache__ / .git）"
   echo "[DRY-RUN] 将 deploy/web.sh 复制为 $INSTALL_DIR/web.sh 并设为可执行"
 else
@@ -123,17 +132,38 @@ if [[ $DRY_RUN -eq 1 ]]; then
   exit 0
 fi
 
+# 自动探测 SSH 端口和公网 IP，直接给出可复制的完整命令，不要求用户翻文档
+SSH_PORT="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
+if [[ -z "$SSH_PORT" ]]; then
+  SSH_PORT="$(ss -lntp 2>/dev/null | awk '/sshd/{for(i=1;i<=NF;i++) if($i ~ /:[0-9]+$/) {split($i,a,":"); print a[2]; exit}}')"
+fi
+[[ -z "$SSH_PORT" ]] && SSH_PORT="<你的SSH端口>"
+
+SERVER_IP="$(curl -s --max-time 4 https://api.ipify.org 2>/dev/null || true)"
+if [[ -z "$SERVER_IP" ]]; then
+  SERVER_IP="$(curl -s --max-time 4 https://ifconfig.me 2>/dev/null || true)"
+fi
+[[ -z "$SERVER_IP" ]] && SERVER_IP="<服务器公网IP>"
+
 echo
 echo "===== 部署完成（$MODE 模式）====="
 echo "安装目录: $INSTALL_DIR"
 if [[ "$MODE" == "systemd" ]]; then
-  echo "监测服务:  systemctl status dynamic-ip-monitor"
-  echo "Web 服务:   systemctl status dynamic-ip-monitor-web"
-  echo "查看日志:  journalctl -u dynamic-ip-monitor -f"
-  echo "配置页面:  http://127.0.0.1:10053（在服务器上用 SSH 隧道访问，见 README）"
+  echo "服务状态: systemctl status dynamic-ip-monitor dynamic-ip-monitor-web"
+  echo "查看日志: journalctl -u dynamic-ip-monitor -f"
 else
-  echo "定时任务:  已写入 crontab（每 5 分钟单轮监测，无常驻进程）"
-  echo "运行日志:  tail -f $INSTALL_DIR/data/cron.log"
-  echo "配置页面:  需要配置时执行 $INSTALL_DIR/web.sh，用完 Ctrl+C 退出"
+  echo "定时任务: 已写入 crontab（每 5 分钟单轮监测，无常驻进程）"
+  echo "运行日志: tail -f $INSTALL_DIR/data/cron.log"
+  echo "按需启动配置页: $INSTALL_DIR/web.sh"
 fi
-echo "首次访问配置页面时，按提示创建管理员账号（密码至少 8 位）。"
+echo
+echo "【怎么打开配置页面】"
+echo "1. 在你自己的电脑上打开终端（不是服务器），执行："
+echo "   ssh -p $SSH_PORT -L 10053:127.0.0.1:10053 root@$SERVER_IP"
+echo "2. 保持这个终端窗口不要关闭，在本地浏览器打开："
+echo "   http://127.0.0.1:10053"
+echo "3. 首次访问会提示创建管理员账号，按提示设置即可（密码至少 8 位）。"
+echo "4. 用完后回到终端按 Ctrl+C 关闭隧道。"
+echo
+echo "（上面 <服务器公网IP> 换成云控制台显示的公网 IP，也就是你平时 SSH 连接的那个地址。）"
+echo "说明：配置页面只监听服务器本地 127.0.0.1:10053，不对外网开放。"
