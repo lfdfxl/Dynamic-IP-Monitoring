@@ -89,6 +89,10 @@ def scan_text(text: str, rel: str, keywords: list[str]) -> list[tuple[str, int, 
         if len(keyword) < 3:
             continue
         for match in re.finditer(re.escape(keyword.lower()), lowered):
+            # 公开仓库地址里的账号名本来就是对外可见的，不算泄露
+            context = lowered[max(0, match.start() - 30):match.end() + 10]
+            if "github.com/" in context and ("http://" in context or "https://" in context):
+                continue
             line = text.count("\n", 0, match.start()) + 1
             findings.append((rel, line, "自定义敏感词", keyword))
     return findings
