@@ -31,7 +31,7 @@
   <div class="field">
     <label>&nbsp;</label>
     <button type="submit" class="secondary" formaction="/probe/ipv6" formnovalidate>测试公网 IPv6 探测</button>
-    <div class="hint">仅在「公网探测」模式下使用。程序跑在云服务器上时探测到的是服务器自己的地址，此时该模式没有意义。</div>
+    <div class="hint">仅「公网探测」模式用得上：要求程序所在机器本身有 IPv6 出口。云服务器通常只有 IPv4，点了会直接提示探测失败。</div>
   </div>
   <div class="row">
     <div class="field"><label for="jail_name">SSH jail 名称</label><input type="text" id="jail_name" name="jail_name" value="{{ s.jail_name }}"></div>

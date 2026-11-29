@@ -344,19 +344,33 @@ def case_fail2ban(root: Path) -> None:
 def case_ipv6_probe(root: Path) -> None:
     from app import probe
 
-    with mock.patch.object(probe, "_fetch", return_value="2001:db8:9:8::7\n"):
+    has_route = mock.patch.object(probe, "_has_ipv6_route", return_value=True)
+    with has_route, mock.patch.object(probe, "_fetch", return_value="2001:db8:9:8::7\n"):
         assert probe.detect_public_ipv6() == ("2001:db8:9:8::7", "")
         ips, note = probe.resolve_ipv6_source({"ipv6_mode": "probe"}, ["198.51.100.1", "2001:db8:1:2::5"])
         assert ips == ["198.51.100.1", "2001:db8:9:8::7"] and "公网探测" in note
         ips, note = probe.resolve_ipv6_source({"ipv6_mode": "exact"}, ["2001:db8:1:2::5"])
         assert ips == ["2001:db8:1:2::5"] and not note
-    with mock.patch.object(probe, "_fetch", side_effect=OSError("no ipv6")):
+    with mock.patch.object(probe, "_has_ipv6_route", return_value=True), \
+         mock.patch.object(probe, "_fetch", side_effect=OSError("no ipv6")):
         assert probe.detect_public_ipv6()[0] == ""
         ips, note = probe.resolve_ipv6_source({"ipv6_mode": "probe"}, ["2001:db8:1:2::5"])
         assert ips == ["2001:db8:1:2::5"] and "失败" in note
-    with mock.patch.object(probe, "_fetch", return_value="198.51.100.7"):
+    with mock.patch.object(probe, "_has_ipv6_route", return_value=True), \
+         mock.patch.object(probe, "_fetch", return_value="198.51.100.7"):
         addr, error = probe.detect_public_ipv6()
         assert not addr and "不是 IPv6" in error
+    # 服务器只有链路本地地址时不发请求，直接给一句明确的原因
+    with mock.patch.object(probe, "_has_ipv6_route", return_value=False), \
+         mock.patch.object(probe, "_fetch", side_effect=AssertionError("不该发请求")):
+        addr, error = probe.detect_public_ipv6()
+        assert not addr and "没有可用的 IPv6 出口" in error
+        ips, note = probe.resolve_ipv6_source({"ipv6_mode": "probe"}, ["2001:db8:1:2::5"])
+        assert ips == ["2001:db8:1:2::5"] and "没有可用的 IPv6 出口" in note
+    # 异常要压成短句，不能把 urllib3 的整段报错甩到页面上
+    assert probe._short_error(OSError("[Errno 101] Network is unreachable")) == "本机没有可用的 IPv6 出口"
+    assert probe._short_error(OSError("HTTPSConnectionPool: Read timed out")) == "连接超时"
+    assert "urllib3" not in probe._short_error(OSError("x"))
 
 
 def case_web_flow(root: Path) -> None:
