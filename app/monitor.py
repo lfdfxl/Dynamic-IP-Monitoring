@@ -8,8 +8,9 @@ from typing import Any
 
 from . import db, dns_providers
 from .ddns import resolve_dns
-from .fail2ban import apply_whitelist, build_ignore_list
+from .fail2ban import apply_whitelist, build_ignore_list, ipv6_settings
 from .mailer import send_update_mail
+from .probe import resolve_ipv6_source
 
 MAX_WORKERS = 8
 
@@ -107,13 +108,21 @@ def run_once(force: bool = False) -> dict[str, Any]:
         effective_ips.extend(ips)
 
     all_ips = sorted(set(effective_ips))
-    expected_ignore = build_ignore_list(settings.get("fixed_ips", ""), all_ips)
+    # IPv6 可按掩码放行整个网段（非 NAT6 家庭宽带每台设备一个地址）
+    mode, prefix_len = ipv6_settings(settings)
+    whitelist_ips, source_note = resolve_ipv6_source(settings, all_ips)
+    expected_ignore = build_ignore_list(
+        settings.get("fixed_ips", ""), whitelist_ips, prefix_len if mode != "exact" else 0
+    )
     previous_ignore = (db.get_state("current_ignore", "") or "").split()
     whitelist_changed = sorted(expected_ignore) != sorted(previous_ignore)
 
     if not changes and not whitelist_changed and not force:
         log("INFO", f"所有目标 IP 未变化（共 {len(all_ips)} 个地址），跳过白名单更新", write_db=False)
         return {"status": "unchanged", "ips": all_ips, "changes": [], "message": "IP 未变化"}
+
+    if source_note:
+        log("INFO", source_note, write_db=False)
 
     if force and not changes:
         for target in targets:
@@ -128,7 +137,7 @@ def run_once(force: bool = False) -> dict[str, Any]:
                 }
             )
 
-    result = apply_whitelist(settings, all_ips)
+    result = apply_whitelist(settings, whitelist_ips, prefix_len if mode != "exact" else 0)
     level = "INFO" if result.get("reloaded") else "WARNING"
     log(level, f"fail2ban 白名单：{result['detail']}")
 

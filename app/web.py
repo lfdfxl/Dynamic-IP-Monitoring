@@ -20,10 +20,11 @@ from flask import (
 from . import db
 from .crypto import DATA_DIR
 from .dns_providers import PROVIDERS
-from .fail2ban import apply_whitelist
+from .fail2ban import DEFAULT_IPV6_PREFIX_LEN, IPV6_MODES, apply_whitelist
 from .mail_presets import MAIL_PRESETS
 from .monitor import run_once
 from .port_inspect import inspect_ports
+from .probe import detect_public_ipv6, resolve_ipv6_source
 
 SECRET_FILE = DATA_DIR / "web_secret.key"
 CHECKBOX_KEYS = {"write_port", "simulate", "mail_enabled"}
@@ -263,6 +264,13 @@ def settings():
         if request.form.get("_settings_form") == "1":
             for key in CHECKBOX_KEYS:
                 values[key] = "1" if request.form.get(key) == "1" else "0"
+        if "ipv6_mode" in values and values["ipv6_mode"] not in IPV6_MODES:
+            values["ipv6_mode"] = "exact"
+        if "ipv6_prefix_len" in values:
+            try:
+                values["ipv6_prefix_len"] = str(min(max(int(values["ipv6_prefix_len"]), 1), 128))
+            except ValueError:
+                values["ipv6_prefix_len"] = str(DEFAULT_IPV6_PREFIX_LEN)
         db.set_settings(values)
         db.add_log("INFO", "系统设置已更新")
 
@@ -271,6 +279,9 @@ def settings():
         ips = sorted(
             {ip for target in db.list_targets(enabled_only=True) for ip in (target.get("ips") or [])}
         )
+        ips, note = resolve_ipv6_source(current, ips)
+        if note:
+            db.add_log("INFO", note)
         result = apply_whitelist(current, ips)
         level = "INFO" if result.get("reloaded") else "WARNING"
         db.add_log(level, f"保存设置后应用白名单：{result['detail']}")
@@ -289,6 +300,17 @@ def settings():
         ports=inspect_ports(current),
         presets=MAIL_PRESETS,
     )
+
+
+@app.route("/probe/ipv6", methods=["POST"])
+@login_required
+def probe_ipv6():
+    addr, error = detect_public_ipv6()
+    if addr:
+        flash(f"本机公网 IPv6：{addr}", "success")
+    else:
+        flash(f"公网 IPv6 探测失败：{error}", "error")
+    return redirect(url_for("settings"))
 
 
 @app.route("/mail/test", methods=["POST"])

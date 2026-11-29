@@ -26,6 +26,8 @@ HOST_PATTERN = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?\
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "fixed_ips": "",                 # 每行一个 IP 或 CIDR
+    "ipv6_mode": "exact",            # exact=原地址(/128)；prefix=监测地址按掩码成网段；probe=公网探测地址按掩码成网段
+    "ipv6_prefix_len": "64",         # ipv6_mode 非 exact 时使用的掩码长度
     "jail_name": "sshd",
     "jail_config_path": "/etc/fail2ban/jail.d/dynamic-ip.local",
     "fail2ban_client": "fail2ban-client",

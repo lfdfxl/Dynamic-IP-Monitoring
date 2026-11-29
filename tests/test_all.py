@@ -304,10 +304,20 @@ def case_fail2ban(root: Path) -> None:
     ips = build_ignore_list("10.0.0.1", ["198.51.100.1", "198.51.100.1", "bad"])
     assert "127.0.0.0/8" in ips and "::1/128" in ips and "10.0.0.1/32" in ips and "198.51.100.1/32" in ips
     assert "bad" not in ips
+    # IPv6 掩码模式：非 NAT6 家庭宽带需要放行整个网段，IPv4 与回环地址不受影响
+    fixed = build_ignore_list("", ["198.51.100.9", "2001:db8:1:2::5"], 64)
+    assert "2001:db8:1:2::/64" in fixed and "198.51.100.9/32" in fixed and "::1/128" in fixed
+    assert build_ignore_list("", ["2001:db8:1:2::5"]) == ["127.0.0.0/8", "::1/128", "2001:db8:1:2::5/128"]
+    assert "2001:db8:1::/56" in build_ignore_list("", ["2001:db8:1::/56"], 64)  # 不把已有网段收窄
+    assert build_ignore_list("", ["2001:db8:1:2::5"], 128)[-1] == "2001:db8:1:2::5/128"
     cfg = dict(db.get_all_settings())
     cfg.update({"simulate": "1"})
     r = apply_whitelist(cfg, ["198.51.100.1", "2001:db8::1"])
     assert r["ok"] and r["reloaded"] and "2001:db8::1/128" in r["ips"]
+    cfg.update({"ipv6_mode": "prefix", "ipv6_prefix_len": "64"})
+    r = apply_whitelist(cfg, ["198.51.100.1", "2001:db8::1"])
+    assert "2001:db8::/64" in r["ips"] and "198.51.100.1/32" in r["ips"]
+    cfg["ipv6_mode"] = "exact"
     cfg["simulate"] = "0"
     cfg["jail_config_path"] = str(root / "jail.d" / "test.local")
     r = apply_whitelist(cfg, ["198.51.100.1"])
@@ -329,6 +339,24 @@ def case_fail2ban(root: Path) -> None:
     assert not errors, errors
     leftovers = list((root / "jail.d").glob("*.tmp"))
     assert not leftovers, leftovers
+
+
+def case_ipv6_probe(root: Path) -> None:
+    from app import probe
+
+    with mock.patch.object(probe, "_fetch", return_value="2001:db8:9:8::7\n"):
+        assert probe.detect_public_ipv6() == ("2001:db8:9:8::7", "")
+        ips, note = probe.resolve_ipv6_source({"ipv6_mode": "probe"}, ["198.51.100.1", "2001:db8:1:2::5"])
+        assert ips == ["198.51.100.1", "2001:db8:9:8::7"] and "公网探测" in note
+        ips, note = probe.resolve_ipv6_source({"ipv6_mode": "exact"}, ["2001:db8:1:2::5"])
+        assert ips == ["2001:db8:1:2::5"] and not note
+    with mock.patch.object(probe, "_fetch", side_effect=OSError("no ipv6")):
+        assert probe.detect_public_ipv6()[0] == ""
+        ips, note = probe.resolve_ipv6_source({"ipv6_mode": "probe"}, ["2001:db8:1:2::5"])
+        assert ips == ["2001:db8:1:2::5"] and "失败" in note
+    with mock.patch.object(probe, "_fetch", return_value="198.51.100.7"):
+        addr, error = probe.detect_public_ipv6()
+        assert not addr and "不是 IPv6" in error
 
 
 def case_web_flow(root: Path) -> None:
@@ -383,6 +411,17 @@ def case_web_flow(root: Path) -> None:
     assert db.get_setting("fixed_ips") == "10.0.0.8"
     assert db.get_setting("smtp_host") == "smtp.qq.com"
     assert client.post("/target/save", data={"label": "no-csrf"}).status_code == 400
+    # IPv6 白名单方式：非法值回落到 exact，掩码长度收敛到 1..128
+    client.post(
+        "/settings",
+        data={"csrf_token": csrf(), "ipv6_mode": "bogus", "ipv6_prefix_len": "999"},
+    )
+    assert db.get_setting("ipv6_mode") == "exact" and db.get_setting("ipv6_prefix_len") == "128"
+    from app import web as web_module
+
+    with mock.patch.object(web_module, "detect_public_ipv6", return_value=("2001:db8::9", "")):
+        client.post("/probe/ipv6", data={"csrf_token": csrf()})
+    assert db.get_setting("ipv6_mode") == "exact"
 
 
 def case_monitor(root: Path) -> None:
@@ -417,6 +456,11 @@ def case_monitor(root: Path) -> None:
                            return_value={"ok": False, "reloaded": False, "detail": "fail", "ips": []}):
         assert monitor.run_once()["status"] == "error"
     assert db.get_target(1)["ips"] == ["203.0.113.1"]
+    # IPv6 掩码模式：白名单里写入的是网段
+    db.set_settings({"ipv6_mode": "prefix", "ipv6_prefix_len": "64"})
+    with mock.patch.object(monitor, "resolve_dns", return_value=ResolveResult(ips=["2001:db8:1:2::5"])):
+        r = monitor.run_once(force=True)
+    assert any(str(ip).endswith("/64") for ip in r["whitelist"]["ips"]), r["whitelist"]
 
 
 def case_stress(root: Path) -> None:
@@ -452,6 +496,7 @@ CASES = {
     "adapters_signing": case_adapters,
     "mailer": case_mailer,
     "fail2ban": case_fail2ban,
+    "ipv6_probe": case_ipv6_probe,
     "web_flow": case_web_flow,
     "monitor": case_monitor,
     "stress": case_stress,

@@ -12,6 +12,39 @@ from typing import Iterable
 # 覆盖配置后必须保留的本地回环地址，避免误伤本机连接
 BASE_IGNORE = ["127.0.0.1/8", "::1/128"]
 
+# IPv6 白名单方式：exact = 原地址（/128）；prefix = 监测地址按掩码截断成网段；
+# probe = 公网探测到的地址按掩码截断成网段
+IPV6_MODES = ("exact", "prefix", "probe")
+DEFAULT_IPV6_PREFIX_LEN = 64
+
+
+def ipv6_settings(settings: dict[str, str]) -> tuple[str, int]:
+    """读取并校正 IPv6 白名单设置，返回 (模式, 掩码长度)。"""
+    mode = (settings.get("ipv6_mode") or "exact").strip().lower()
+    if mode not in IPV6_MODES:
+        mode = "exact"
+    try:
+        prefix_len = int(str(settings.get("ipv6_prefix_len") or DEFAULT_IPV6_PREFIX_LEN).strip())
+    except ValueError:
+        prefix_len = DEFAULT_IPV6_PREFIX_LEN
+    return mode, min(max(prefix_len, 1), 128)
+
+
+def prefix_ipv6(values: Iterable[str], prefix_len: int) -> list[str]:
+    """把 IPv6 地址按掩码截断成网段；IPv4 与已有更短前缀的网段原样保留。"""
+    if prefix_len <= 0 or prefix_len >= 128:
+        return [str(value) for value in values]
+    result: list[str] = []
+    for value in values:
+        try:
+            net = ipaddress.ip_network(str(value).strip(), strict=False)
+        except ValueError:
+            continue
+        if net.version == 6 and prefix_len < net.prefixlen:
+            net = ipaddress.ip_network(f"{net.network_address}/{prefix_len}", strict=False)
+        result.append(str(net))
+    return result
+
 
 def parse_ip_list(text: str) -> list[str]:
     """解析 IP / CIDR 列表（每行一个，兼容逗号、分号分隔），去重保序。"""
@@ -50,9 +83,18 @@ def normalize_addresses(values: Iterable[str] | str | None) -> list[str]:
     return result
 
 
-def build_ignore_list(fixed_ips_text: str, dynamic_ips: Iterable[str] | str | None) -> list[str]:
-    """固定 IP + 所有动态 IP + 回环地址，去重保序。"""
-    return normalize_addresses([*BASE_IGNORE, *parse_ip_list(fixed_ips_text), *list(dynamic_ips or [])])
+def build_ignore_list(
+    fixed_ips_text: str, dynamic_ips: Iterable[str] | str | None, ipv6_prefix_len: int = 0
+) -> list[str]:
+    """固定 IP + 所有动态 IP + 回环地址，去重保序。
+
+    ipv6_prefix_len 只作用于动态 IPv6 地址（0 表示按原地址 /128 放行）：
+    非 NAT6 的家庭宽带每台设备一个 IPv6，按 /64 之类的网段放行才能覆盖全家。
+    """
+    if isinstance(dynamic_ips, str):
+        dynamic_ips = [dynamic_ips] if dynamic_ips else []
+    dynamic = prefix_ipv6(list(dynamic_ips or []), ipv6_prefix_len)
+    return normalize_addresses([*BASE_IGNORE, *parse_ip_list(fixed_ips_text), *dynamic])
 
 
 def render_jail_config(jail_name: str, ignore_ips: list[str], ssh_port: str = "", write_port: bool = False) -> str:
@@ -66,12 +108,19 @@ def render_jail_config(jail_name: str, ignore_ips: list[str], ssh_port: str = ""
     return "\n".join(lines) + "\n"
 
 
-def apply_whitelist(settings: dict[str, str], dynamic_ips: Iterable[str] | str | None) -> dict[str, object]:
+def apply_whitelist(
+    settings: dict[str, str], dynamic_ips: Iterable[str] | str | None, ipv6_prefix_len: int | None = None
+) -> dict[str, object]:
     """将「固定 IP + 所有动态 IP」写入 jail 覆盖配置，并 reload 生效。
 
+    ipv6_prefix_len 为 None 时按设置里的 ipv6_mode / ipv6_prefix_len 决定
+    （exact 模式不截断，否则 IPv6 按该掩码截断成网段）。
     返回字典：ok(文件写入成功) / reloaded / simulated / detail / ips / config_path。
     """
-    ignore_ips = build_ignore_list(settings.get("fixed_ips", ""), dynamic_ips)
+    mode, prefix_len = ipv6_settings(settings)
+    if ipv6_prefix_len is None:
+        ipv6_prefix_len = prefix_len if mode != "exact" else 0
+    ignore_ips = build_ignore_list(settings.get("fixed_ips", ""), dynamic_ips, ipv6_prefix_len)
     jail_name = (settings.get("jail_name") or "sshd").strip() or "sshd"
     config_path = Path((settings.get("jail_config_path") or "").strip())
     simulate = settings.get("simulate") == "1"

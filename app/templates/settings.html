@@ -13,6 +13,27 @@
     <div class="hint">每行一个；程序会自动加入本机回环地址，并追加所有监测目标的当前 IP。</div>
   </div>
   <div class="row">
+    <div class="field">
+      <label for="ipv6_mode">IPv6 白名单方式</label>
+      <select id="ipv6_mode" name="ipv6_mode">
+        <option value="exact" {% if s.ipv6_mode != 'prefix' and s.ipv6_mode != 'probe' %}selected{% endif %}>精确地址（原样放行，IPv6 即 /128）</option>
+        <option value="prefix" {% if s.ipv6_mode == 'prefix' %}selected{% endif %}>监测地址 + 掩码 → 整个网段</option>
+        <option value="probe" {% if s.ipv6_mode == 'probe' %}selected{% endif %}>公网探测地址 + 掩码 → 整个网段</option>
+      </select>
+      <div class="hint">家庭宽带没开 NAT6 时，每台设备各有一个 IPv6，只放行路由器出口地址会把其它设备挡在外面，这时选「网段」。</div>
+    </div>
+    <div class="field">
+      <label for="ipv6_prefix_len">IPv6 掩码长度</label>
+      <input type="number" id="ipv6_prefix_len" name="ipv6_prefix_len" value="{{ s.ipv6_prefix_len }}" min="1" max="128">
+      <div class="hint">通常填 64。运营商按 /56 或 /60 分配时填对应值；填得比实际分配短会放行更多地址。</div>
+    </div>
+  </div>
+  <div class="field">
+    <label>&nbsp;</label>
+    <button type="submit" class="secondary" formaction="/probe/ipv6" formnovalidate>测试公网 IPv6 探测</button>
+    <div class="hint">仅在「公网探测」模式下使用。程序跑在云服务器上时探测到的是服务器自己的地址，此时该模式没有意义。</div>
+  </div>
+  <div class="row">
     <div class="field"><label for="jail_name">SSH jail 名称</label><input type="text" id="jail_name" name="jail_name" value="{{ s.jail_name }}"></div>
     <div class="field"><label for="fail2ban_client">fail2ban-client 路径</label><input type="text" id="fail2ban_client" name="fail2ban_client" value="{{ s.fail2ban_client }}"></div>
   </div>
