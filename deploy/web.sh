@@ -9,5 +9,5 @@ if [[ ! -x .venv/bin/python ]]; then
   exit 1
 fi
 
-echo "配置页面监听 127.0.0.1:10053，用完按 Ctrl+C 退出。"
-exec .venv/bin/python run_web.py --port 10053
+echo "配置页面监听 127.0.0.1:50053，用完按 Ctrl+C 退出。"
+exec .venv/bin/python run_web.py --port 50053

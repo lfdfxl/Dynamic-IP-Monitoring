@@ -46,7 +46,7 @@ def access_hint(port: int) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="本地配置页面")
-    parser.add_argument("--port", type=int, default=10053, help="本地监听端口，默认 10053")
+    parser.add_argument("--port", type=int, default=50053, help="本地监听端口，默认 50053")
     args = parser.parse_args()
 
     try:
