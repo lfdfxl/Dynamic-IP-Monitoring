@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""全量回归测试：多线程并发执行，各用例用线程局部数据库隔离。
+
+线程上限取 CPU 逻辑线程数的 2/3。运行：python tests/test_all.py
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app import db, monitor  # noqa: E402
+from app import crypto  # noqa: E402
+from app.dns_providers import PROVIDERS, adapters, signing  # noqa: E402
+from app.dns_providers import resolve_provider  # noqa: E402
+from app.ddns import ResolveResult, normalize_ip, resolve_dns  # noqa: E402
+from app.fail2ban import (  # noqa: E402
+    apply_whitelist,
+    build_ignore_list,
+    parse_ip_list,
+)
+from app.mail_presets import MAIL_PRESETS, preset_by_host  # noqa: E402
+from app.mailer import (  # noqa: E402
+    build_body,
+    build_subject,
+    parse_recipients,
+    send_test_mail,
+)
+
+MAX_WORKERS = max(1, (os.cpu_count() or 2) * 2 // 3)
+
+
+# ---------------- 各测试用例 ----------------
+
+def case_crypto(root: Path) -> None:
+    assert crypto.get_fernet() is crypto.get_fernet()
+    token = crypto.encrypt_text("secret-code")
+    assert token != "secret-code" and crypto.decrypt_text(token) == "secret-code"
+    assert crypto.decrypt_text("bad-token") == ""
+    assert crypto.encrypt_text(None)
+    key = (root / "extra.key")
+    crypto.use_key_file(key)
+    try:
+        assert crypto.encrypt_text("x") != "x"
+        assert key.exists()
+    finally:
+        crypto.use_key_file(None)
+
+
+def case_db_targets(root: Path) -> None:
+    tid, err = db.save_target(
+        {"source": "dns", "host": "Home.Example.COM.", "record_type": "AAAA",
+         "dns_server": "192.0.2.53", "label": "家里"}
+    )
+    assert tid and not err, err
+    target = db.get_target(tid)
+    assert target["host"] == "home.example.com" and target["record_type"] == "AAAA"
+    assert target["dns_server"] == "192.0.2.53"
+    tid2, err = db.save_target({"source": "dns", "host": "b.example.com", "record_type": "A"})
+    assert tid2 and tid2 != tid
+    assert len(db.list_targets()) == 2
+    db.set_target_enabled(tid2, False)
+    assert len(db.list_targets(enabled_only=True)) == 1
+    db.update_target_state(tid, ips=["2001:db8::1"], changed_at="t", checked_at="t")
+    assert db.get_target(tid)["ips"] == ["2001:db8::1"]
+    db.delete_target(tid)
+    assert len(db.list_targets()) == 1
+    for bad in (
+        {"source": "x", "host": "a.example.com"},
+        {"source": "dns", "host": "not a host"},
+        {"source": "dns", "host": "a.example.com", "record_type": "CNAME"},
+        {"source": "dns", "host": "a.example.com", "dns_server": "example.com"},
+    ):
+        _, err = db.save_target(bad)
+        assert err, bad
+
+
+def case_db_accounts(root: Path) -> None:
+    aid, err = db.save_account("cloudflare", "CF", {"api_token": "tok-1"})
+    assert aid and not err
+    assert db.get_account(aid)["auth"] == {"api_token": "tok-1"}
+    db.save_account("cloudflare", "CF2", {"api_token": ""}, aid)
+    acc = db.get_account(aid)
+    assert acc["label"] == "CF2" and acc["auth"]["api_token"] == "tok-1"
+    aid2, _ = db.save_account("dnspod", "DP", {"id": "1", "token": "2"})
+    assert aid2 and aid2 != aid
+    db.delete_account(aid2)
+    assert len(db.list_accounts()) == 1
+    db.set_settings({"fixed_ips": "10.0.0.1", "smtp_host": "smtp.qq.com"})
+    db.set_settings({"fixed_ips": "10.0.0.2"})
+    assert db.get_setting("fixed_ips") == "10.0.0.2"
+    assert db.get_setting("smtp_host") == "smtp.qq.com"
+
+
+def case_db_migration(root: Path) -> None:
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM targets")
+        for key, value in {
+            "ddns_host": "legacy.example.com",
+            "ip_source": "dns",
+        }.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                (key, crypto.encrypt_text(value)),
+            )
+        conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('last_ip', '192.0.2.4')")
+    db.init_db()
+    targets = db.list_targets()
+    assert len(targets) == 1 and targets[0]["host"] == "legacy.example.com"
+    assert targets[0]["ips"] == ["192.0.2.4"]
+    assert db.get_setting("ddns_host") == ""
+    db.init_db()
+    assert len(db.list_targets()) == 1
+
+
+def case_ddns(root: Path) -> None:
+    assert normalize_ip("192.0.2.4", 4) == "192.0.2.4"
+    assert normalize_ip("2001:db8::1", 4) is None
+    assert normalize_ip("[2001:db8::1]", 6) == "2001:db8::1"
+    assert normalize_ip("bad", 4) is None
+
+    class Answer:
+        def __init__(self, values):
+            self.values = values
+
+        def __iter__(self):
+            return (SimpleNamespace(address=v) for v in self.values)
+
+    def fake_resolve(host, rdtype, lifetime=None):
+        table = {
+            ("a.example.com", "A"): ["198.51.100.1", "198.51.100.2"],
+            ("a.example.com", "AAAA"): ["2001:db8::1"],
+        }
+        return Answer(table.get((host, rdtype), []))
+
+    resolver = mock.MagicMock()
+    resolver.resolve.side_effect = fake_resolve
+    with mock.patch("dns.resolver.Resolver", return_value=resolver):
+        r = resolve_dns("a.example.com", "A")
+        assert r.ok and r.ips == ["198.51.100.1", "198.51.100.2"]
+        r = resolve_dns("a.example.com", "AAAA", "192.0.2.53")
+        assert r.ok and r.ips == ["2001:db8::1"]
+        assert resolver.nameservers == ["192.0.2.53"]
+        r = resolve_dns("a.example.com", "BOTH")
+        assert r.ok and r.ips == ["198.51.100.1", "198.51.100.2", "2001:db8::1"]
+        r = resolve_dns("none.example.com", "A")
+        assert not r.ok and r.error
+
+
+def _check_signing(pem: str) -> None:
+    """纯函数签名校验，不 patch 全局 requests（与适配器用例共用同一进程）。"""
+    h1 = signing.aws_sigv4_headers(
+        "GET", "route53.amazonaws.com", "/2013-04-01/hostedzone/Z/rrset",
+        {"name": "a.example.com."}, "AK", "SK", amz_date="20260101T000000Z",
+    )
+    h2 = signing.aws_sigv4_headers(
+        "GET", "route53.amazonaws.com", "/2013-04-01/hostedzone/Z/rrset",
+        {"name": "a.example.com."}, "AK", "SK", amz_date="20260101T000000Z",
+    )
+    assert h1 == h2 and h1["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AK/")
+    url = signing.aliyun_signed_url(
+        {"Action": "DescribeDomainRecords"}, "AK", "SK",
+        timestamp="2026-01-01T00:00:00Z", nonce="fixed",
+    )
+    assert "Signature=" in url and "AccessKeyId=AK" in url
+    hw = signing.huawei_signed_headers(
+        "GET", "dns.myhuaweicloud.com", "/v2/zones/z/recordsets", {}, "AK", "SK",
+        sdk_date="20260101T000000Z",
+    )
+    assert hw["Authorization"].startswith("SDK-HMAC-SHA256 Access=AK")
+    jwt = signing.google_jwt_assertion(
+        {"client_email": "svc@example.com", "private_key": pem},
+        signing.GOOGLE_DNS_SCOPE, now=1767225600,
+    )
+    assert len(jwt.split(".")) == 3
+
+
+def _fake_response(payload, text=""):
+    return SimpleNamespace(
+        json=lambda: payload,
+        text=text,
+        raise_for_status=lambda: None,
+    )
+
+
+def case_adapters(root: Path) -> None:
+    """用假响应验证 10 个平台的解析映射，不联网。"""
+    host, zone, zone_name = "home.example.com", "example.com", "example.com"
+
+    def fake_get(url, **kwargs):
+        if "dnsapi.cn" in url:
+            return _fake_response({"status": {"code": "1"}, "records": [{"type": "A", "value": "192.0.2.4"}]})
+        if "alidns" in url:
+            return _fake_response({"DomainRecords": {"Record": [{"RR": "home", "Type": "A", "Value": "192.0.2.5"}]}})
+        if "myhuaweicloud" in url:
+            return _fake_response({"recordsets": [{"type": "A", "records": ["192.0.2.6"]}]})
+        if "cloudflare" in url:
+            return _fake_response({"success": True, "result": [{"type": "A", "content": "192.0.2.7"}]})
+        if "route53" in url:
+            xml = (
+                '<r53:ListResourceRecordSetsResponse xmlns:r53="https://route53.amazonaws.com/doc/2013-04-01/">'
+                '<r53:ResourceRecordSet><r53:Name>home.example.com.</r53:Name><r53:Type>A</r53:Type>'
+                '<r53:ResourceRecords><r53:ResourceRecord><r53:Value>192.0.2.8</r53:Value>'
+                '</r53:ResourceRecord></r53:ResourceRecords></r53:ResourceRecordSet>'
+                '</r53:ListResourceRecordSetsResponse>'
+            )
+            return _fake_response({}, xml)
+        if "dns.googleapis.com" in url:
+            return _fake_response({"rrsets": [{"type": "A", "rrdatas": ["192.0.2.9"]}]})
+        if "management.azure.com" in url:
+            return _fake_response({"value": [{"name": "home", "properties": {"ARecords": [{"ipv4Address": "192.0.2.10"}]}}]})
+        if "godaddy" in url:
+            return _fake_response([{"type": "A", "data": "192.0.2.11"}])
+        if "linode" in url:
+            return _fake_response({"data": [{"type": "A", "name": "home", "target": "192.0.2.12"}], "pages": 1})
+        if "digitalocean" in url:
+            return _fake_response({"domain_records": [{"type": "A", "name": host, "data": "192.0.2.13"}]})
+        raise AssertionError(f"unexpected url {url}")
+
+    creds = {
+        "dnspod": {"id": "1", "token": "2"},
+        "aliyun": {"access_key_id": "1", "access_key_secret": "2"},
+        "huawei": {"access_key_id": "1", "secret_access_key": "2"},
+        "cloudflare": {"api_token": "1"},
+        "route53": {"access_key_id": "1", "secret_access_key": "2"},
+        "gcloud": {"service_account": '{"client_email":"x","private_key":"y","project_id":"p"}'},
+        "azure": {"tenant_id": "1", "client_id": "2", "client_secret": "3", "subscription_id": "4"},
+        "godaddy": {"api_key": "1", "api_secret": "2"},
+        "linode": {"api_token": "1"},
+        "digitalocean": {"api_token": "1"},
+    }
+    expected = {
+        "dnspod": "192.0.2.4", "aliyun": "192.0.2.5", "huawei": "192.0.2.6",
+        "cloudflare": "192.0.2.7", "route53": "192.0.2.8", "gcloud": "192.0.2.9",
+        "azure": "192.0.2.10", "godaddy": "192.0.2.11", "linode": "192.0.2.12",
+        "digitalocean": "192.0.2.13",
+    }
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    creds["gcloud"]["service_account"] = __import__("json").dumps(
+        {"client_email": "x", "private_key": pem, "project_id": "p"}
+    )
+    _check_signing(pem)  # 签名纯函数校验，与适配器共用私钥
+
+    token_response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"access_token": "t"})
+
+    def fake_post(url, **kwargs):
+        if "dnsapi.cn" in url:
+            return _fake_response({"status": {"code": "1"}, "records": [{"type": "A", "value": "192.0.2.4"}]})
+        return token_response
+
+    with mock.patch.object(adapters, "_get", side_effect=fake_get), \
+         mock.patch.object(adapters.requests, "post", side_effect=fake_post), \
+         mock.patch.object(signing.requests, "post", side_effect=fake_post):
+        for provider, want in expected.items():
+            zone_arg = "12345" if provider == "linode" else ("rg" if provider == "azure" else zone)
+            zone_name_arg = zone_name if provider in ("azure", "linode") else ""
+            result = resolve_provider(
+                {"provider": provider, "auth": creds[provider]},
+                {"host": host, "record_type": "A", "zone": zone_arg, "zone_name": zone_name_arg},
+            )
+            assert result.ok and result.ips == [want], (provider, result.error, result.ips)
+        assert signing.azure_access_token("t", "c", "s") == "t"
+        assert signing.google_access_token({"client_email": "x", "private_key": pem}) == "t"
+    assert len(PROVIDERS) == 10
+
+
+def case_mailer(root: Path) -> None:
+    assert 5 <= len([k for k in MAIL_PRESETS if k != "custom"]) <= 9
+    assert preset_by_host("smtp.qq.com") == "qq"
+    assert preset_by_host("smtp.unknown.com") == "custom"
+    assert parse_recipients("a@example.com, c@example.com;\ne@example.com") == [
+        "a@example.com", "c@example.com", "e@example.com"
+    ]
+    changes = [{
+        "label": "<script>x</script>", "old": [], "new": ["192.0.2.4"], "source": "dns",
+    }]
+    body = build_body(changes, "t", "ok", ["127.0.0.1/8"])
+    assert "<script>" not in body and "&lt;script&gt;" in body
+    assert "192.0.2.4" in body
+    assert "脚本" not in body
+    assert "个域名" in build_subject([{"label": "a", "old": [], "new": ["198.51.100.1"]}] * 2)
+    cfg = dict(db.get_all_settings())
+    ok, msg = send_test_mail(cfg)
+    assert not ok and "配置不完整" in msg
+
+
+def case_fail2ban(root: Path) -> None:
+    assert parse_ip_list("10.0.0.1\n10.0.0.1, 192.168.0.0/16") == ["10.0.0.1/32", "192.168.0.0/16"]
+    ips = build_ignore_list("10.0.0.1", ["198.51.100.1", "198.51.100.1", "bad"])
+    assert "127.0.0.0/8" in ips and "::1/128" in ips and "10.0.0.1/32" in ips and "198.51.100.1/32" in ips
+    assert "bad" not in ips
+    cfg = dict(db.get_all_settings())
+    cfg.update({"simulate": "1"})
+    r = apply_whitelist(cfg, ["198.51.100.1", "2001:db8::1"])
+    assert r["ok"] and r["reloaded"] and "2001:db8::1/128" in r["ips"]
+    cfg["simulate"] = "0"
+    cfg["jail_config_path"] = str(root / "jail.d" / "test.local")
+    r = apply_whitelist(cfg, ["198.51.100.1"])
+    assert r["ok"] and Path(cfg["jail_config_path"]).exists()
+    # 并发写同一路径，临时文件名应互不冲突
+    errors = []
+
+    def writer(i):
+        try:
+            apply_whitelist(cfg, [f"10.0.{i}.1"])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(str(exc))
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    leftovers = list((root / "jail.d").glob("*.tmp"))
+    assert not leftovers, leftovers
+
+
+def case_web_flow(root: Path) -> None:
+    from app.web import app
+
+    db.set_settings({"simulate": "1"})
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    def csrf():
+        with client.session_transaction() as session:
+            return session.get("csrf_token", "")
+
+    assert client.get("/").headers["Location"].endswith("/setup")
+    client.get("/setup")
+    assert client.post(
+        "/setup",
+        data={"csrf_token": csrf(), "username": "admin", "password": "Pass12345", "confirm": "Pass12345"},
+    ).status_code == 302
+    client.get("/login")
+    r = client.post(
+        "/login", data={"csrf_token": csrf(), "username": "admin", "password": "Pass12345"}
+    )
+    assert r.headers["Location"].endswith("/targets")
+    for path, keyword in (
+        ("/targets", "监测目标"),
+        ("/accounts", "托管平台账号"),
+        ("/settings", "fail2ban 白名单"),
+        ("/logs", "运行日志"),
+    ):
+        r = client.get(path)
+        assert r.status_code == 200 and keyword in r.get_data(as_text=True), path
+    client.post(
+        "/target/save",
+        data={"csrf_token": csrf(), "label": "家", "source": "dns", "host": "h.example.com", "record_type": "A"},
+    )
+    assert len(db.list_targets()) == 1
+    client.post(
+        "/account/save",
+        data={"csrf_token": csrf(), "provider": "cloudflare", "label": "CF", "api_token": "tok"},
+    )
+    aid = db.list_accounts()[0]["id"]
+    client.post(
+        "/target/save",
+        data={"csrf_token": csrf(), "source": "provider", "host": "p.example.com",
+              "record_type": "A", "account_id": aid, "zone": "z"},
+    )
+    assert len(db.list_targets()) == 2
+    # 只提交部分设置，未提交项应保留
+    db.set_settings({"smtp_host": "smtp.qq.com", "fixed_ips": "10.0.0.9"})
+    client.post("/settings", data={"csrf_token": csrf(), "fixed_ips": "10.0.0.8"})
+    assert db.get_setting("fixed_ips") == "10.0.0.8"
+    assert db.get_setting("smtp_host") == "smtp.qq.com"
+    assert client.post("/target/save", data={"label": "no-csrf"}).status_code == 400
+
+
+def case_monitor(root: Path) -> None:
+    db.set_settings({"simulate": "1", "mail_enabled": "0", "fixed_ips": "192.0.2.1"})
+    db.save_target({"source": "dns", "host": "a.example.com", "record_type": "A", "label": "A"})
+    db.save_target({"source": "dns", "host": "b.example.com", "record_type": "AAAA", "label": "AAAA"})
+    aid, _ = db.save_account("cloudflare", "CF", {"api_token": "x"})
+    db.save_target(
+        {"source": "provider", "host": "c.example.com", "record_type": "A", "account_id": aid, "zone": "z", "label": "P"}
+    )
+
+    def fake_resolve(host, record_type="A", dns_server=""):
+        return {
+            "a.example.com": ResolveResult(ips=["203.0.113.1"]),
+            "b.example.com": ResolveResult(ips=["2001:db8::1"]),
+        }.get(host, ResolveResult(error="unknown"))
+
+    def fake_provider(account, target):
+        return ResolveResult(ips=["198.51.100.1"])
+
+    with mock.patch.object(monitor, "resolve_dns", side_effect=fake_resolve), \
+         mock.patch.object(monitor.dns_providers, "resolve_provider", side_effect=fake_provider):
+        r = monitor.run_once()
+        assert r["status"] == "changed" and len(r["changes"]) == 3
+        assert set(r["ips"]) == {"203.0.113.1", "2001:db8::1", "198.51.100.1"}
+        before = len(db.get_logs(1000))
+        r2 = monitor.run_once()
+        assert r2["status"] == "unchanged" and len(db.get_logs(1000)) == before
+    # 白名单失败不推进状态
+    with mock.patch.object(monitor, "resolve_dns", return_value=ResolveResult(ips=["203.0.113.2"])), \
+         mock.patch.object(monitor, "apply_whitelist",
+                           return_value={"ok": False, "reloaded": False, "detail": "fail", "ips": []}):
+        assert monitor.run_once()["status"] == "error"
+    assert db.get_target(1)["ips"] == ["203.0.113.1"]
+
+
+def case_stress(root: Path) -> None:
+    """多线程写同一个数据库文件，验证锁与日志限额。"""
+    path = root / "shared.db"
+    db.use_database(path)
+    db.init_db()
+
+    def worker(i):
+        db.use_database(path)
+        try:
+            for j in range(20):
+                db.add_log("INFO", f"w{i}-{j}")
+        finally:
+            db.use_database(None)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    db.use_database(path)
+    assert len(db.get_logs(1000)) == 80
+    db.use_database(None)
+
+
+CASES = {
+    "crypto": case_crypto,
+    "db_targets": case_db_targets,
+    "db_accounts": case_db_accounts,
+    "db_migration": case_db_migration,
+    "ddns": case_ddns,
+    "adapters_signing": case_adapters,
+    "mailer": case_mailer,
+    "fail2ban": case_fail2ban,
+    "web_flow": case_web_flow,
+    "monitor": case_monitor,
+    "stress": case_stress,
+}
+
+
+def _execute(name: str, func) -> tuple[str, bool, str]:
+    root = Path(tempfile.mkdtemp(prefix="dim_test_"))
+    try:
+        db.use_database(root / "monitor.db")
+        db.init_db()
+        func(root)
+        return name, True, ""
+    except Exception as exc:  # noqa: BLE001  汇总所有用例失败
+        import traceback
+        return name, False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+    finally:
+        db.use_database(None)
+        crypto.use_key_file(None)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def main() -> int:
+    print(f"CPU 逻辑线程: {os.cpu_count()} | 测试并发上限: {MAX_WORKERS}")
+    print(f"用例数: {len(CASES)}\n")
+    results: list[tuple[str, bool, str]] = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = {pool.submit(_execute, name, func): name for name, func in CASES.items()}
+        for future in as_completed(futures):
+            results.append(future.result())
+    results.sort()
+    failed = 0
+    for name, ok, detail in results:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}")
+        if not ok:
+            failed += 1
+            print(detail)
+    print(f"\n结果: {len(results) - failed}/{len(results)} 通过，{failed} 失败")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

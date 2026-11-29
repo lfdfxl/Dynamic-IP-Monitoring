@@ -8,13 +8,19 @@
 :root{--bg:#f5f7fa;--card:#fff;--text:#1f2937;--muted:#6b7280;--primary:#2563eb;--border:#e5e7eb;--danger:#dc2626;--ok:#059669}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6}
-header{background:#fff;border-bottom:1px solid var(--border);padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}
+header{background:#fff;border-bottom:1px solid var(--border);padding:0 24px}
+header .top{height:56px;display:flex;align-items:center;justify-content:space-between}
 header .brand{font-weight:700;font-size:16px;color:var(--primary)}
-nav a{margin-left:18px;color:var(--muted);text-decoration:none}
-nav a:hover{color:var(--primary)}
-main{max-width:920px;margin:24px auto;padding:0 16px}
+header nav a{margin-left:18px;color:var(--muted);text-decoration:none;font-size:13px}
+header nav a:hover{color:var(--primary)}
+.tabs{display:flex;gap:4px;overflow-x:auto}
+.tabs a{padding:10px 16px;color:var(--muted);text-decoration:none;border-bottom:2px solid transparent;white-space:nowrap}
+.tabs a:hover{color:var(--primary)}
+.tabs a.active{color:var(--primary);border-bottom-color:var(--primary);font-weight:700}
+main{max-width:1100px;margin:24px auto;padding:0 16px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:20px 24px;margin-bottom:18px;box-shadow:0 1px 2px rgba(0,0,0,.03)}
 .card h2{margin:0 0 16px;font-size:16px;border-left:3px solid var(--primary);padding-left:10px}
+.card h3{margin:20px 0 12px;font-size:14px}
 label{display:block;font-weight:600;margin-bottom:6px}
 input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:6px;font:inherit;background:#fff;color:var(--text)}
 textarea{min-height:78px;resize:vertical;font-family:ui-monospace,Consolas,monospace}
@@ -22,10 +28,11 @@ textarea{min-height:78px;resize:vertical;font-family:ui-monospace,Consolas,monos
 .hint{color:var(--muted);font-size:12px;margin-top:4px}
 .row{display:flex;gap:16px;flex-wrap:wrap}
 .row>.field{flex:1;min-width:200px}
-button,.btn{background:var(--primary);color:#fff;border:0;border-radius:6px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}
+button,.btn{background:var(--primary);color:#fff;border:0;border-radius:6px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}
 button:hover,.btn:hover{opacity:.88}
-button.secondary{background:#e5e7eb;color:var(--text)}
-button.danger{background:var(--danger)}
+button.secondary,.btn.secondary{background:#e5e7eb;color:var(--text)}
+button.danger,.btn.danger{background:var(--danger)}
+button.small,.btn.small{padding:5px 10px;font-size:12px}
 .checkbox{display:flex;align-items:center;gap:8px;font-weight:600;margin-bottom:12px}
 .checkbox input{width:16px;height:16px}
 .flash{padding:10px 14px;border-radius:6px;margin-bottom:16px}
@@ -34,7 +41,7 @@ button.danger{background:var(--danger)}
 .flash.warn{background:#fffbeb;color:#b45309;border:1px solid #fcd34d}
 .flash.info{background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe}
 .panel{background:#f9fafb;border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:14px}
-.panel .k{color:var(--muted);font-size:12px;display:inline-block;min-width:130px}
+.panel .k{color:var(--muted);font-size:12px;display:inline-block;min-width:140px}
 .panel .v{font-weight:700}
 .panel .advice{margin-top:10px;padding:10px 12px;border-radius:6px;line-height:1.7}
 .panel .advice.ok{background:#ecfdf5;color:var(--ok);border:1px solid #a7f3d0}
@@ -45,26 +52,37 @@ th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);ver
 th{background:#f9fafb;color:var(--muted);font-weight:600}
 code{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}
 .tag{display:inline-block;padding:2px 8px;border-radius:12px;font-size:12px;background:#eff6ff;color:var(--primary)}
+.tag.off{background:#f3f4f6;color:var(--muted)}
 .center{max-width:420px;margin:60px auto}
 .muted{color:var(--muted)}
 pre{white-space:pre-wrap;word-break:break-all;font-size:12px}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">动态 IP 白名单监测</div>
+  <div class="top">
+    <div class="brand">动态 IP 白名单监测</div>
+    {% if session.get('logged_in') %}
+    <nav>
+      <span class="muted">{{ admin_name }}</span>
+      <a href="{{ url_for('logout') }}">退出</a>
+    </nav>
+    {% endif %}
+  </div>
   {% if session.get('logged_in') %}
-  <nav>
-    <a href="{{ url_for('config') }}">配置</a>
-    <a href="{{ url_for('logs') }}">日志</a>
-    <a href="{{ url_for('logout') }}">退出</a>
-  </nav>
+  <div class="tabs">
+    <a href="{{ url_for('targets') }}" class="{% if active == 'targets' %}active{% endif %}">监测目标</a>
+    <a href="{{ url_for('accounts') }}" class="{% if active == 'accounts' %}active{% endif %}">托管平台</a>
+    <a href="{{ url_for('settings') }}" class="{% if active == 'settings' %}active{% endif %}">系统设置</a>
+    <a href="{{ url_for('logs') }}" class="{% if active == 'logs' %}active{% endif %}">运行日志</a>
+  </div>
   {% endif %}
 </header>
 <main>
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for category, message in messages %}
-      <div class="flash {{ 'ok' if category == 'success' else 'err' }}">{{ message }}</div>
+      <div class="flash {{ 'ok' if category == 'success' else ('err' if category == 'error' else category) }}">{{ message }}</div>
     {% endfor %}
   {% endwith %}
   {% block content %}{% endblock %}

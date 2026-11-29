@@ -5,7 +5,9 @@ import ipaddress
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
+from typing import Iterable
 
 # 覆盖配置后必须保留的本地回环地址，避免误伤本机连接
 BASE_IGNORE = ["127.0.0.1/8", "::1/128"]
@@ -29,17 +31,28 @@ def parse_ip_list(text: str) -> list[str]:
     return result
 
 
-def build_ignore_list(fixed_ips_text: str, dynamic_ip: str | None) -> list[str]:
-    items = list(BASE_IGNORE) + parse_ip_list(fixed_ips_text)
-    seen = set(items)
-    if dynamic_ip:
+def normalize_addresses(values: Iterable[str] | str | None) -> list[str]:
+    """把一组地址/网段规范化去重；单个字符串或 None 均可。"""
+    if isinstance(values, str) or values is None:
+        values = [values] if values else []
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not value:
+            continue
         try:
-            normalized = str(ipaddress.ip_address(dynamic_ip.strip()))
-            if normalized not in seen:
-                items.append(normalized)
+            normalized = str(ipaddress.ip_network(str(value).strip(), strict=False))
         except ValueError:
-            pass
-    return items
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            result.append(normalized)
+    return result
+
+
+def build_ignore_list(fixed_ips_text: str, dynamic_ips: Iterable[str] | str | None) -> list[str]:
+    """固定 IP + 所有动态 IP + 回环地址，去重保序。"""
+    return normalize_addresses([*BASE_IGNORE, *parse_ip_list(fixed_ips_text), *list(dynamic_ips or [])])
 
 
 def render_jail_config(jail_name: str, ignore_ips: list[str], ssh_port: str = "", write_port: bool = False) -> str:
@@ -53,12 +66,12 @@ def render_jail_config(jail_name: str, ignore_ips: list[str], ssh_port: str = ""
     return "\n".join(lines) + "\n"
 
 
-def apply_whitelist(settings: dict[str, str], dynamic_ip: str | None) -> dict[str, object]:
-    """将「固定IP + 当前动态IP」写入 jail 覆盖配置，并 reload 生效。
+def apply_whitelist(settings: dict[str, str], dynamic_ips: Iterable[str] | str | None) -> dict[str, object]:
+    """将「固定 IP + 所有动态 IP」写入 jail 覆盖配置，并 reload 生效。
 
     返回字典：ok(文件写入成功) / reloaded / simulated / detail / ips / config_path。
     """
-    ignore_ips = build_ignore_list(settings.get("fixed_ips", ""), dynamic_ip)
+    ignore_ips = build_ignore_list(settings.get("fixed_ips", ""), dynamic_ips)
     jail_name = (settings.get("jail_name") or "sshd").strip() or "sshd"
     config_path = Path((settings.get("jail_config_path") or "").strip())
     simulate = settings.get("simulate") == "1"
@@ -88,9 +101,11 @@ def apply_whitelist(settings: dict[str, str], dynamic_ip: str | None) -> dict[st
         settings.get("ssh_port", ""),
         settings.get("write_port") == "1",
     )
+    tmp_path = None
     try:
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = config_path.with_name(config_path.name + ".tmp")
+        # 每次写独立临时文件，避免 Web 与守护进程并发时互相覆盖
+        tmp_path = config_path.with_name(f"{config_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
         tmp_path.write_text(content, encoding="utf-8")
         os.replace(tmp_path, config_path)
         try:
@@ -98,6 +113,11 @@ def apply_whitelist(settings: dict[str, str], dynamic_ip: str | None) -> dict[st
         except OSError:
             pass
     except Exception as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         result["detail"] = f"写入 jail 配置失败: {exc}"
         return result
     result["ok"] = True

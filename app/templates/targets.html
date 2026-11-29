@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block title %}监测目标 - 动态IP监测{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>监测目标</h2>
+  <p class="muted">每个目标独立记录 IP 变更；所有目标的当前地址会合并写入同一份 fail2ban 白名单。</p>
+  <table>
+    <thead><tr><th>名称</th><th>来源</th><th>域名 / 记录</th><th>当前 IP</th><th>最近检查</th><th>状态</th><th>操作</th></tr></thead>
+    <tbody>
+      {% for t in targets %}
+      <tr>
+        <td>{{ t.label }}</td>
+        <td>{{ '托管平台' if t.source == 'provider' else 'DNS 查询' }}</td>
+        <td>
+          {{ t.host }}<br>
+          <span class="muted">{{ t.record_type }}{% if t.source == 'dns' and t.dns_server %} · DNS {{ t.dns_server }}{% endif %}{% if t.source == 'provider' %} · {{ t.account_label or '账号已删除' }}{% endif %}</span>
+        </td>
+        <td><pre>{{ ', '.join(t.ips) or '尚未同步' }}</pre>{% if t.last_error %}<span style="color:#dc2626;font-size:12px;">{{ t.last_error }}</span>{% endif %}</td>
+        <td>{{ t.last_check or '尚未检查' }}</td>
+        <td><span class="tag {% if not t.enabled %}off{% endif %}">{{ '启用' if t.enabled else '已停用' }}</span></td>
+        <td>
+          <div class="actions">
+            <a class="btn small secondary" href="{{ url_for('targets') }}?edit={{ t.id }}">编辑</a>
+            <form method="post" action="{{ url_for('target_toggle', target_id=t.id) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="small secondary">{{ '停用' if t.enabled else '启用' }}</button>
+            </form>
+            <form method="post" action="{{ url_for('target_delete', target_id=t.id) }}" onsubmit="return confirm('确认删除该监测目标？');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="small danger">删除</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7" class="muted">还没有监测目标，先在下面添加一个。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card" id="editor">
+  <h2>{{ '编辑监测目标' if editing else '添加监测目标' }}</h2>
+  <form method="post" action="{{ url_for('target_save') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="id" value="{{ editing.id if editing else '' }}">
+    <div class="row">
+      <div class="field"><label for="label">名称</label><input type="text" id="label" name="label" value="{{ editing.label if editing else '' }}" placeholder="例如 家里宽带"></div>
+      <div class="field">
+        <label for="source">获取方式</label>
+        <select id="source" name="source">
+          <option value="dns" {% if not editing or editing.source == 'dns' %}selected{% endif %}>DNS 查询</option>
+          <option value="provider" {% if editing and editing.source == 'provider' %}selected{% endif %}>托管平台 API</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="record_type">记录类型</label>
+        <select id="record_type" name="record_type">
+          <option value="A" {% if not editing or editing.record_type == 'A' %}selected{% endif %}>A（IPv4）</option>
+          <option value="AAAA" {% if editing and editing.record_type == 'AAAA' %}selected{% endif %}>AAAA（IPv6）</option>
+          <option value="BOTH" {% if editing and editing.record_type == 'BOTH' %}selected{% endif %}>A + AAAA</option>
+        </select>
+      </div>
+    </div>
+    <div class="field"><label for="host">监测域名</label><input type="text" id="host" name="host" value="{{ editing.host if editing else '' }}" placeholder="home.example.com"></div>
+
+    <div id="dns-box">
+      <div class="field">
+        <label for="dns_server">指定 DNS 服务器（可选）</label>
+        <input type="text" id="dns_server" name="dns_server" value="{{ editing.dns_server if editing else '' }}" placeholder="例如 192.0.2.53 这样的 DNS 服务器 IP">
+        <div class="hint">留空用系统 DNS；指定后直接向该服务器查询，可减少缓存影响。</div>
+      </div>
+    </div>
+
+    <div id="provider-box">
+      <div class="row">
+        <div class="field">
+          <label for="account_id">托管平台账号</label>
+          <select id="account_id" name="account_id">
+            <option value="">请选择</option>
+            {% for a in accounts %}
+            <option value="{{ a.id }}" {% if editing and editing.account_id == a.id %}selected{% endif %}>{{ a.label }}（{{ a.provider }}）</option>
+            {% endfor %}
+          </select>
+          <div class="hint">先在「托管平台」标签添加账号。</div>
+        </div>
+        <div class="field"><label for="zone">区域</label><input type="text" id="zone" name="zone" value="{{ editing.zone if editing else '' }}" placeholder="主域名 / Zone ID / 资源组"><div class="hint" id="zone-hint"></div></div>
+        <div class="field"><label for="zone_name">区域名（部分平台需要）</label><input type="text" id="zone_name" name="zone_name" value="{{ editing.zone_name if editing else '' }}" placeholder="Azure / Linode 填主域名"></div>
+      </div>
+    </div>
+
+    <button type="submit">{{ '保存修改' if editing else '添加目标' }}</button>
+    {% if editing %}<a class="btn secondary" href="{{ url_for('targets') }}">取消编辑</a>{% endif %}
+  </form>
+</div>
+
+<div class="card">
+  <h2>手动触发</h2>
+  <form method="post" action="{{ url_for('check') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="checkbox"><input type="checkbox" name="force" value="1"> 强制刷新（即使 IP 未变化也重新应用白名单并发邮件）</label>
+    <button type="submit">立即执行一次监测</button>
+  </form>
+</div>
+
+<script>
+(function () {
+  var source = document.getElementById('source');
+  var account = document.getElementById('account_id');
+  var zoneHint = document.getElementById('zone-hint');
+  var hints = {{ zone_hints|tojson }};
+  function toggle() {
+    document.getElementById('dns-box').style.display = source.value === 'dns' ? 'block' : 'none';
+    document.getElementById('provider-box').style.display = source.value === 'provider' ? 'block' : 'none';
+    updateHint();
+  }
+  function updateHint() {
+    var provider = (account.options[account.selectedIndex] || {}).text || '';
+    var key = '';
+    Object.keys(hints).forEach(function (k) { if (provider.indexOf('（' + hints[k] + '）') >= 0) key = k; });
+    zoneHint.textContent = key ? hints[key] : '';
+  }
+  source.addEventListener('change', toggle);
+  account.addEventListener('change', updateHint);
+  document.addEventListener('DOMContentLoaded', toggle);
+})();
+</script>
+{% endblock %}

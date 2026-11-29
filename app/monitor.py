@@ -1,77 +1,181 @@
-"""监测主逻辑：解析 DDNS IP → 更新 fail2ban 白名单 → 发送通知邮件。"""
+"""监测主逻辑：多目标并发解析 → 汇聚 fail2ban 白名单 → 发送通知邮件。"""
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
-from . import db
-from .ddns import resolve_current_ip
-from .fail2ban import apply_whitelist
+from . import db, dns_providers
+from .ddns import resolve_dns
+from .fail2ban import apply_whitelist, build_ignore_list
 from .mailer import send_update_mail
 
+MAX_WORKERS = 8
 
-def log(level: str, message: str) -> None:
+
+def log(level: str, message: str, write_db: bool = True) -> None:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         print(f"[{stamp}] [{level}] {message}", flush=True)
     except UnicodeEncodeError:
         print(f"[{stamp}] [{level}] {message.encode('ascii', 'replace').decode()}", flush=True)
-    try:
-        db.add_log(level, message)
-    except Exception:
-        pass
+    if write_db:
+        try:
+            db.add_log(level, message)
+        except Exception:
+            pass
+
+
+def _resolve_target(
+    target: dict[str, Any], account: dict[str, Any] | None
+) -> tuple[list[str] | None, str]:
+    """解析单个目标。成功返回 (ips, '')；失败返回 (None, 原因)。
+
+    账号由主线程预先取好传入：子线程共享 db 的线程局部存储，不能自行读库。
+    """
+    if target["source"] == "provider":
+        if account is None:
+            return None, "托管平台账号不存在"
+        result = dns_providers.resolve_provider(account, target)
+    else:
+        result = resolve_dns(target["host"], target["record_type"], target.get("dns_server", ""))
+    if not result.ok:
+        return None, result.error
+    return result.ips, result.note
 
 
 def run_once(force: bool = False) -> dict[str, Any]:
     """执行单轮监测。force=True 时即使 IP 未变化也重新应用白名单并通知。"""
     settings = db.get_all_settings()
-    if settings.get("ip_source") != "dnspod" and not settings.get("ddns_host", "").strip():
-        log("ERROR", "未配置 DDNS 域名，跳过本轮监测")
-        return {"status": "error", "message": "未配置 DDNS 域名"}
+    targets = db.list_targets(enabled_only=True)
+    if not targets:
+        log("ERROR", "未配置任何监测目标，跳过本轮监测")
+        return {"status": "error", "message": "未配置监测目标"}
 
-    ip, note = resolve_current_ip(settings)
-    if not ip:
-        log("ERROR", f"公网 IP 解析失败：{note}")
-        return {"status": "error", "message": note}
-
-    last_ip = db.get_state("last_ip", "")
     check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     db.set_state("last_check", check_time)
 
-    if ip == last_ip and not force:
-        log("INFO", f"IP 未变化（{ip}），{note}")
-        return {"status": "unchanged", "ip": ip, "message": note}
+    # 账号在主线程预先取好，避免子线程访问线程局部数据库
+    accounts: dict[int, dict[str, Any] | None] = {}
+    for target in targets:
+        if target["source"] == "provider" and target.get("account_id"):
+            accounts[target["id"]] = db.get_account(int(target["account_id"]))
 
-    if force and ip == last_ip:
-        log("INFO", f"强制刷新白名单（IP 仍为 {ip}）；{note}")
-    else:
-        log("INFO", f"检测到 IP 变化：{last_ip or '(首次同步)'} → {ip}；{note}")
-    result = apply_whitelist(settings, ip)
+    # 并发解析各目标（线程数不超过 8）
+    outcomes: dict[int, tuple[list[str] | None, str]] = {}
+    with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(targets))) as pool:
+        futures = {
+            pool.submit(_resolve_target, target, accounts.get(target["id"])): target
+            for target in targets
+        }
+        for future in as_completed(futures):
+            target = futures[future]
+            try:
+                outcomes[target["id"]] = future.result()
+            except Exception as exc:  # noqa: BLE001 单目标异常不影响其它目标
+                outcomes[target["id"]] = (None, f"解析异常: {exc}")
+
+    changes: list[dict[str, Any]] = []
+    resolved: dict[int, list[str]] = {}
+    effective_ips: list[str] = []
+    errors: list[str] = []
+    for target in targets:
+        target_id = target["id"]
+        old = list(target.get("ips") or [])
+        ips, note = outcomes[target_id]
+        if ips is None:
+            errors.append(f"{target['label']}: {note}")
+            log("ERROR", f"[{target['label']}] 解析失败：{note}")
+            db.update_target_state(target_id, checked_at=check_time, error=note)
+            effective_ips.extend(old)  # 解析失败时保留旧 IP，避免把人锁在外面
+            continue
+        resolved[target_id] = ips
+        if ips != old:
+            changes.append(
+                {
+                    "target_id": target_id,
+                    "label": target["label"],
+                    "old": old,
+                    "new": ips,
+                    "source": target["source"],
+                }
+            )
+            log("INFO", f"[{target['label']}] IP 变化：{','.join(old) or '(首次)'} → {','.join(ips)}；{note}")
+        else:
+            db.update_target_state(target_id, checked_at=check_time, error="")
+        effective_ips.extend(ips)
+
+    all_ips = sorted(set(effective_ips))
+    expected_ignore = build_ignore_list(settings.get("fixed_ips", ""), all_ips)
+    previous_ignore = (db.get_state("current_ignore", "") or "").split()
+    whitelist_changed = sorted(expected_ignore) != sorted(previous_ignore)
+
+    if not changes and not whitelist_changed and not force:
+        log("INFO", f"所有目标 IP 未变化（共 {len(all_ips)} 个地址），跳过白名单更新", write_db=False)
+        return {"status": "unchanged", "ips": all_ips, "changes": [], "message": "IP 未变化"}
+
+    if force and not changes:
+        for target in targets:
+            current = list(target.get("ips") or [])
+            changes.append(
+                {
+                    "target_id": target["id"],
+                    "label": target["label"],
+                    "old": current,
+                    "new": current,
+                    "source": target["source"],
+                }
+            )
+
+    result = apply_whitelist(settings, all_ips)
     level = "INFO" if result.get("reloaded") else "WARNING"
     log(level, f"fail2ban 白名单：{result['detail']}")
 
-    db.set_state("last_ip", ip)
-    db.set_state("last_ip_change", check_time)
-    db.set_state("current_ignore", " ".join(result.get("ips", [])))
+    # 白名单写入失败时不推进任何目标的 IP 状态，下一轮会重试
+    if not result.get("ok"):
+        for change in changes:
+            db.update_target_state(change["target_id"], checked_at=check_time, error=str(result["detail"]))
+        return {
+            "status": "error",
+            "message": str(result["detail"]),
+            "whitelist": result,
+            "changes": changes,
+        }
 
-    if settings.get("mail_enabled") == "1":
+    # 白名单成功后才提交 IP 变更，避免写入失败导致状态丢失
+    for change in changes:
+        target_id = change["target_id"]
+        if target_id in resolved:
+            db.update_target_state(
+                target_id, ips=resolved[target_id], changed_at=check_time, checked_at=check_time, error=""
+            )
+
+    db.set_state("current_ignore", " ".join(result.get("ips", [])))
+    db.set_state("last_check", check_time)
+    if changes:
+        db.set_state("last_ip_change", check_time)
+        db.set_state("last_ip", ", ".join(all_ips))
+
+    if settings.get("mail_enabled") == "1" and changes:
         ok, message = send_update_mail(
             settings,
-            last_ip,
-            ip,
-            str(result["detail"]),
+            changes,
             check_time,
+            str(result["detail"]),
             list(result.get("ips", [])),
         )
         log("INFO" if ok else "WARNING", f"通知邮件：{message}")
 
     return {
-        "status": "changed",
-        "old_ip": last_ip,
-        "ip": ip,
+        "status": "changed" if changes else "unchanged",
+        "ips": all_ips,
+        "ip": ", ".join(all_ips),
+        "old_ip": ", ".join(dict.fromkeys(ip for change in changes for ip in change["old"])),
+        "changes": changes,
+        "errors": errors,
         "whitelist": result,
-        "message": note,
+        "message": f"{len(changes)} 个目标变更，{len(all_ips)} 个地址",
         "check_time": check_time,
     }
 

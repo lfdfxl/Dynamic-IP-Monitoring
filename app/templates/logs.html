@@ -19,10 +19,17 @@
   </table>
 </div>
 <div class="card">
+  <h2>手动触发</h2>
+  <form method="post" action="{{ url_for('check') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label class="checkbox"><input type="checkbox" name="force" value="1"> 强制刷新（即使 IP 未变化也重新应用白名单并发邮件）</label>
+    <button type="submit">立即执行一次监测</button>
+  </form>
+</div>
+<div class="card">
   <form method="post" action="{{ url_for('logs') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <button type="submit" name="action" value="clear" class="danger">清空日志</button>
-    <a class="btn secondary" href="{{ url_for('config') }}">返回配置</a>
   </form>
 </div>
 {% endblock %}

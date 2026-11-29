@@ -1,90 +1,82 @@
-"""DDNS 域名解析：系统 DNS 查询 / 腾讯云 DNSPod API 两种来源。"""
+"""DNS 解析：支持 A / AAAA / 两者同时，可指定 DNS 服务器。"""
 from __future__ import annotations
 
 import ipaddress
 import socket
+from dataclasses import dataclass, field
 
-import requests
+import dns.resolver
 
-DNSPOD_ENDPOINT = "https://dnsapi.cn/Record.List"
-USER_AGENT = "DynamicIPMonitor/1.0"
+DEFAULT_TIMEOUT = 6
 
 
-def normalize_ipv4(value: str) -> str | None:
+@dataclass
+class ResolveResult:
+    ips: list[str] = field(default_factory=list)
+    error: str = ""
+    note: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return not self.error
+
+
+def normalize_ip(value: str, version: int) -> str | None:
+    """校验并规范化地址；版本不符或格式错误返回 None。"""
     try:
-        addr = ipaddress.ip_address(value.strip())
-        return str(addr) if addr.version == 4 else None
+        addr = ipaddress.ip_address(value.strip().strip("[]"))
     except ValueError:
         return None
+    return str(addr) if addr.version == version else None
 
 
-def resolve_by_dns(host: str) -> tuple[str | None, str]:
-    """优先使用 dnspython 查询 A 记录，失败时回退 socket。"""
-    host = host.strip()
+def _query(host: str, rdtype: str, nameservers: list[str] | None) -> list[str]:
+    resolver = dns.resolver.Resolver(configure=not nameservers)
+    resolver.timeout = DEFAULT_TIMEOUT
+    resolver.lifetime = DEFAULT_TIMEOUT
+    if nameservers:
+        resolver.nameservers = nameservers
+    answer = resolver.resolve(host, rdtype, lifetime=DEFAULT_TIMEOUT)
+    return [str(record.address) for record in answer]
+
+
+def _fallback_ipv4(host: str) -> list[str]:
+    infos = socket.getaddrinfo(host, None, socket.AF_INET)
+    return [info[4][0] for info in infos]
+
+
+def resolve_dns(host: str, record_type: str = "A", dns_server: str = "") -> ResolveResult:
+    """解析域名。BOTH 模式下只要有一种记录解析成功即视为成功。"""
+    host = host.strip().lower().rstrip(".")
     if not host:
-        return None, "DDNS 域名为空"
-    ips: list[str] = []
-    note = ""
-    try:
-        import dns.resolver
+        return ResolveResult(error="域名为空")
+    record_type = record_type.upper()
+    types = ["A", "AAAA"] if record_type == "BOTH" else [record_type]
+    server = dns_server.strip()
+    nameservers = [server] if server else None
 
-        answer = dns.resolver.resolve(host, "A", lifetime=6)
-        ips = sorted({str(record.address) for record in answer})
-    except Exception as exc:  # dnspython 不可用或查询失败，回退系统解析
-        note = f"dnspython 查询失败({exc})，已回退系统解析"
+    result = ResolveResult()
+    notes: list[str] = []
+    for rdtype in types:
+        version = 4 if rdtype == "A" else 6
+        raw: list[str] = []
         try:
-            infos = socket.getaddrinfo(host, None, socket.AF_INET)
-            ips = sorted({info[4][0] for info in infos})
-        except socket.gaierror as exc2:
-            return None, f"DNS 解析失败: {exc2}"
-    if not ips:
-        return None, "未解析到 IPv4 地址"
-    return ips[0], ((note + " | ") if note else "") + "解析结果: " + ",".join(ips)
+            raw = _query(host, rdtype, nameservers)
+        except Exception as exc:
+            # 未指定 DNS 服务器时 A 记录可退回系统解析；其余情况记录原因
+            if rdtype == "A" and not nameservers:
+                try:
+                    raw = _fallback_ipv4(host)
+                except socket.gaierror:
+                    notes.append(f"{rdtype}: {exc}")
+            else:
+                notes.append(f"{rdtype}: {exc}")
+        result.ips.extend(sorted({ip for ip in (normalize_ip(v, version) for v in raw) if ip}))
 
-
-def resolve_by_dnspod(domain_id: str, token: str, domain: str, subdomain: str) -> tuple[str | None, str]:
-    """通过 DNSPod API 直接读取 A 记录，绕开本地 DNS 缓存。"""
-    if not all([domain_id.strip(), token.strip(), domain.strip(), subdomain.strip()]):
-        return None, "DNSPod 参数不完整（需要 ID、Token、主域名、子域名）"
-    payload = {
-        "login_token": f"{domain_id.strip()},{token.strip()}",
-        "domain": domain.strip(),
-        "sub_domain": subdomain.strip(),
-        "record_type": "A",
-        "format": "json",
-    }
-    try:
-        resp = requests.post(
-            DNSPOD_ENDPOINT,
-            data=payload,
-            headers={"User-Agent": USER_AGENT},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        body = resp.json()
-    except Exception as exc:
-        return None, f"DNSPod API 请求失败: {exc}"
-    if str(body.get("status", {}).get("code", "")) != "1":
-        return None, f"DNSPod API 返回错误: {body.get('status', {}).get('message', '未知错误')}"
-    ips = []
-    for record in body.get("records", []):
-        if str(record.get("type", "")).upper() == "A":
-            normalized = normalize_ipv4(str(record.get("value", "")))
-            if normalized:
-                ips.append(normalized)
-    if not ips:
-        return None, "DNSPod 中未找到有效的 A 记录"
-    ips = sorted(set(ips))
-    return ips[0], "DNSPod 记录: " + ",".join(ips)
-
-
-def resolve_current_ip(settings: dict[str, str]) -> tuple[str | None, str]:
-    """按配置来源解析当前公网 IP。"""
-    if settings.get("ip_source") == "dnspod":
-        return resolve_by_dnspod(
-            settings.get("dnspod_id", ""),
-            settings.get("dnspod_token", ""),
-            settings.get("dnspod_domain", ""),
-            settings.get("dnspod_subdomain", ""),
-        )
-    return resolve_by_dns(settings.get("ddns_host", ""))
+    if not result.ips:
+        result.error = "；".join(notes) or "未解析到地址"
+        return result
+    result.note = "解析结果: " + ",".join(result.ips)
+    if notes:
+        result.note += "（" + "；".join(notes) + "）"
+    return result

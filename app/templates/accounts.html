@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}托管平台 - 动态IP监测{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>托管平台账号</h2>
+  <p class="muted">通过平台 API 直接读取解析记录，绕开本地 DNS 缓存。凭据加密存储在服务器本地，不会写入日志。</p>
+  <table>
+    <thead><tr><th>名称</th><th>平台</th><th>被引用</th><th>添加时间</th><th>操作</th></tr></thead>
+    <tbody>
+      {% for a in accounts %}
+      <tr>
+        <td>{{ a.label }}</td>
+        <td><span class="tag">{{ providers[a.provider].label if a.provider in providers else a.provider }}</span></td>
+        <td>{{ '是' if targets|selectattr('account_id', 'equalto', a.id)|list else '否' }}</td>
+        <td>{{ a.created_at }}</td>
+        <td>
+          <div class="actions">
+            <a class="btn small secondary" href="{{ url_for('accounts') }}?edit={{ a.id }}">编辑</a>
+            <form method="post" action="{{ url_for('account_delete', account_id=a.id) }}" onsubmit="return confirm('确认删除该账号？');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="small danger">删除</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">还没有平台账号。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card" id="editor">
+  <h2>{{ '编辑账号' if editing else '添加平台账号' }}</h2>
+  <form method="post" action="{{ url_for('account_save') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="id" value="{{ editing.id if editing else '' }}">
+    <div class="row">
+      <div class="field">
+        <label for="provider">平台</label>
+        <select id="provider" name="provider" {% if editing %}disabled{% endif %}>
+          {% for key, spec in providers.items() %}
+          <option value="{{ key }}" {% if editing and editing.provider == key %}selected{% endif %}>{{ spec.label }}</option>
+          {% endfor %}
+        </select>
+        {% if editing %}<input type="hidden" name="provider" value="{{ editing.provider }}">{% endif %}
+      </div>
+      <div class="field"><label for="label">备注名称</label><input type="text" id="label" name="label" value="{{ editing.label if editing else '' }}" placeholder="例如 家里 DNSPod"></div>
+    </div>
+    <div id="cred-fields"></div>
+    <div class="hint" id="zone-label"></div>
+    {% if editing %}<div class="hint">留空的凭据字段会保留原值；要清除某项请先删除该账号再重建。</div>{% endif %}
+    <div style="margin-top:14px;">
+      <button type="submit">{{ '保存修改' if editing else '添加账号' }}</button>
+      {% if editing %}<a class="btn secondary" href="{{ url_for('accounts') }}">取消编辑</a>{% endif %}
+    </div>
+  </form>
+</div>
+
+<div class="card">
+  <h2>平台说明</h2>
+  <table>
+    <thead><tr><th>平台</th><th>区域填写</th><th>凭据</th><th>官方文档</th></tr></thead>
+    <tbody>
+      {% for key, spec in providers.items() %}
+      <tr>
+        <td>{{ spec.label }}</td>
+        <td>{{ spec.zone_label }}</td>
+        <td>{{ spec.fields|map(attribute=1)|join('、') }}</td>
+        <td>{% if spec.doc %}<a href="{{ spec.doc }}" target="_blank" rel="noopener">查看</a>{% else %}—{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<script>
+(function () {
+  var providers = {{ providers|tojson }};
+  var sel = document.getElementById('provider');
+  var box = document.getElementById('cred-fields');
+  var zoneLabel = document.getElementById('zone-label');
+  var current = {{ editing_auth|tojson }};
+  function render() {
+    var spec = providers[sel.value];
+    if (!spec) { box.innerHTML = ''; return; }
+    zoneLabel.textContent = '监测目标里的「区域」填：' + spec.zone_label;
+    var html = '<div class="row">';
+    spec.fields.forEach(function (f) {
+      var key = f[0], name = f[1], secret = f[2];
+      var type = secret ? 'password' : 'text';
+      var val = current[key] || '';
+      html += '<div class="field"><label for="f-' + key + '">' + name + '</label>'
+        + '<input type="' + type + '" id="f-' + key + '" name="' + key + '" value="' + val.replace(/"/g, '&quot;') + '" autocomplete="off"></div>';
+    });
+    html += '</div>';
+    box.innerHTML = html;
+  }
+  sel.addEventListener('change', render);
+  document.addEventListener('DOMContentLoaded', render);
+})();
+</script>
+{% endblock %}
