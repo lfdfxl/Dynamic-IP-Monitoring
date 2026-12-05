@@ -2,7 +2,7 @@
 {% block title %}运行日志 - 动态IP监测{% endblock %}
 {% block content %}
 <div class="card">
-  <h2>运行日志（最新在前，最多 200 条）</h2>
+  <h2>运行日志（最新在前，保留最近 {{ keep }} 条，本页显示最新 {{ logs|length }} 条）</h2>
   <table>
     <thead><tr><th style="width:170px;">时间</th><th style="width:80px;">级别</th><th>内容</th></tr></thead>
     <tbody>

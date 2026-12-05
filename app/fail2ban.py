@@ -5,12 +5,17 @@ import ipaddress
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from typing import Iterable
 
 # 覆盖配置后必须保留的本地回环地址，避免误伤本机连接
 BASE_IGNORE = ["127.0.0.1/8", "::1/128"]
+
+# 程序自己生成的旧版配置文件名（已被 zz- 前缀取代），可安全删除
+STALE_GENERATED_NAMES = ("dynamic-ip.local",)
+STALE_TMP_AGE = 3600
 
 # IPv6 白名单方式：exact = 原地址（/128）；prefix = 监测地址按掩码截断成网段；
 # probe = 公网探测到的地址按掩码截断成网段
@@ -108,6 +113,60 @@ def render_jail_config(jail_name: str, ignore_ips: list[str], ssh_port: str = ""
     return "\n".join(lines) + "\n"
 
 
+def _remove_stale_files(config_path: Path) -> list[str]:
+    """删除程序生成的旧版配置（被排序更靠后的新文件取代）和残留的临时文件。
+
+    只认带「由 Dynamic IP Monitor 自动生成」标记的文件，user 手写的配置不会被动。
+    """
+    removed: list[str] = []
+    try:
+        candidates = list(config_path.parent.iterdir())
+    except OSError:
+        return removed
+    now = time.time()
+    for path in candidates:
+        if not path.is_file() or path == config_path:
+            continue
+        if path.name in STALE_GENERATED_NAMES:
+            try:
+                head = path.read_text(encoding="utf-8", errors="replace").lstrip().splitlines()[0]
+            except (OSError, IndexError):
+                continue
+            if "Dynamic IP Monitor" in head:
+                try:
+                    path.unlink()
+                    removed.append(path.name)
+                except OSError:
+                    pass
+        elif path.name.endswith(".tmp") and ".local." in path.name:
+            try:
+                if now - path.stat().st_mtime > STALE_TMP_AGE:
+                    path.unlink()
+                    removed.append(path.name)
+            except OSError:
+                pass
+    return removed
+
+
+def _shadowing_files(config_path: Path, jail_name: str) -> list[str]:
+    """同目录下按文件名排序在本文件之后、且配了同一个 jail 的文件——它们会覆盖本文件的 ignoreip。"""
+    try:
+        candidates = sorted(path for path in config_path.parent.iterdir() if path.is_file())
+    except OSError:
+        return []
+    shadows: list[str] = []
+    for path in candidates:
+        if path == config_path or path.suffix not in (".conf", ".local") or path.name <= config_path.name:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if f"[{jail_name}]" in text:
+            shadows.append(path.name)
+    return shadows
+
+
 def apply_whitelist(
     settings: dict[str, str], dynamic_ips: Iterable[str] | str | None, ipv6_prefix_len: int | None = None
 ) -> dict[str, object]:
@@ -144,6 +203,13 @@ def apply_whitelist(
         result["detail"] = "jail 配置路径必须为绝对路径"
         return result
 
+    # 顺手清掉程序自己生成的旧版文件 / 残留临时文件（不碰用户手写的配置）
+    removed = _remove_stale_files(config_path)
+    stale_note = f"；已清理旧文件：{'、'.join(removed)}" if removed else ""
+
+    def _detail(text: str) -> str:
+        return text + stale_note
+
     content = render_jail_config(
         jail_name,
         ignore_ips,
@@ -167,15 +233,22 @@ def apply_whitelist(
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        result["detail"] = f"写入 jail 配置失败: {exc}"
+        result["detail"] = _detail(f"写入 jail 配置失败: {exc}")
         return result
     result["ok"] = True
+    shadows = _shadowing_files(config_path, jail_name)
+    shadow_note = (
+        f"；注意：{'、'.join(shadows)} 按文件名排序在本文件之后，会覆盖这里的 ignoreip，"
+        "请把它和本文件合并，或删掉重复的 ignoreip"
+        if shadows
+        else ""
+    )
 
     client = (settings.get("fail2ban_client") or "fail2ban-client").strip() or "fail2ban-client"
     if shutil.which(client) is None and not Path(client).is_file():
-        result["detail"] = (
+        result["detail"] = _detail(
             f"白名单已写入 {config_path}，但未找到 {client} 未能 reload"
-            "（fail2ban 下次启动后生效）"
+            "（fail2ban 下次启动后生效）" + shadow_note
         )
         return result
 
@@ -188,10 +261,12 @@ def apply_whitelist(
         )
         if proc.returncode == 0:
             result["reloaded"] = True
-            result["detail"] = f"已更新 {len(ignore_ips)} 条白名单并 reload jail [{jail_name}]"
+            result["detail"] = _detail(
+                f"已更新 {len(ignore_ips)} 条白名单并 reload jail [{jail_name}]" + shadow_note
+            )
         else:
             message = (proc.stderr or proc.stdout or "").strip()
-            result["detail"] = f"白名单已写入但 reload 失败: {message}"
+            result["detail"] = _detail(f"白名单已写入但 reload 失败: {message}" + shadow_note)
     except Exception as exc:
-        result["detail"] = f"白名单已写入但 reload 异常: {exc}"
+        result["detail"] = _detail(f"白名单已写入但 reload 异常: {exc}" + shadow_note)
     return result

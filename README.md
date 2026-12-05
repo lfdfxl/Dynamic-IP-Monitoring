@@ -11,7 +11,7 @@
 - IPv6 可以按掩码整段放行，适合没开 NAT6、每台设备各一个地址的家庭宽带
 - IP 变了才重写配置、reload 并发邮件；写文件失败不推进状态，下一轮重试
 - 邮箱支持 QQ、网易 163/126、Gmail、Outlook、腾讯企业邮箱、阿里云邮箱、飞书、网易企业邮箱
-- 配置页用标签分区：监测目标、托管平台、系统设置、运行日志
+- 配置页用标签分区：监测目标、托管平台、系统设置、运行日志；每页只有页面底部一个保存按钮，改动未保存就离开会弹窗提示
 - 管理员密码加盐哈希，授权码和 Token 用 Fernet 加密后存 SQLite
 
 程序只管白名单。`maxretry`、`bantime` 这类封禁规则得自己在 fail2ban 里配好。
@@ -32,7 +32,9 @@ python3 -m venv .venv
 
 服务器上要装好 fail2ban，SSH jail 已启用。用 `fail2ban-client status` 确认 jail 名字，默认是 `sshd`。
 
-程序以 root 运行，因为要写 `/etc/fail2ban/jail.d/`。生成的覆盖配置里 `ignoreip` 会盖掉别处的同名项，`127.0.0.1/8` 和 `::1/128` 自动保留。
+程序以 root 运行，因为要写 `/etc/fail2ban/jail.d/`。生成的文件默认是 `/etc/fail2ban/jail.d/zz-dynamic-ip.local`，里面的 `ignoreip` 会盖掉别处的同名项，`127.0.0.1/8` 和 `::1/128` 自动保留。
+
+jail.d 下的文件按文件名排序读取，**排在后面的覆盖前面的**。所以默认文件名带 `zz-` 前缀，保证晚于 `sshd.local` 之类的手写配置被读到。要是把它改成排序更靠前的名字，程序会在日志里提示哪个文件会盖掉它。
 
 系统设置页有端口探测面板，列出 sshd 实际监听端口、fail2ban 默认端口和当前生效端口，并给出是否要填「SSH 端口」的建议。那个字段只决定 fail2ban 封哪个端口，跟 sshd 自己监听哪个端口无关，一般留空。
 
@@ -87,7 +89,7 @@ ssh -p <SSH端口> -L 50053:127.0.0.1:50053 root@<服务器IP>
 
 ## 数据安全
 
-管理员密码用 PBKDF2-HMAC-SHA256 加盐哈希。配置项（授权码、Token 等）用 Fernet 加密后写进 `data/monitor.db`，密钥在 `data/secret.key`，权限 600。Web 会话密钥 `data/web_secret.key` 也是随机生成、权限 600。托管平台账号的凭据编辑时不回显到页面，留空即保留原值。
+管理员密码用 PBKDF2-HMAC-SHA256 加盐哈希。配置项（授权码、Token 等）用 Fernet 加密后写进 `data/monitor.db`，密钥在 `data/secret.key`，权限 600。Web 会话密钥 `data/web_secret.key` 也是随机生成、权限 600。托管平台账号的凭据和邮件授权码都不回显到页面，留空即保留原值。
 
 备份时把 `data/` 一起带上，密钥丢了里面的配置就解不开了。Web 服务固定绑 `127.0.0.1`，别改成 `0.0.0.0`。
 

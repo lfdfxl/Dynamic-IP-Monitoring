@@ -57,6 +57,17 @@ code{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:12px}
 .muted{color:var(--muted)}
 pre{white-space:pre-wrap;word-break:break-all;font-size:12px}
 .actions{display:flex;gap:6px;flex-wrap:wrap}
+.save-bar{display:flex;align-items:center;justify-content:space-between;gap:16px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 24px;margin-bottom:24px;box-shadow:0 2px 8px rgba(0,0,0,.08);position:sticky;bottom:12px;z-index:5}
+.save-bar .save-state{color:var(--muted);font-size:13px}
+.save-bar .save-state.dirty{color:#b45309;font-weight:600}
+.save-bar .save-actions{display:flex;align-items:center;gap:10px}
+.fold summary{cursor:pointer;font-weight:700;color:var(--primary)}
+.fold[open] summary{margin-bottom:14px}
+dialog.unsaved{border:0;border-radius:12px;padding:22px 24px;max-width:440px;width:calc(100% - 32px);box-shadow:0 12px 40px rgba(0,0,0,.22)}
+dialog.unsaved h3{margin:0 0 10px;font-size:16px}
+dialog.unsaved p{margin:0 0 18px;color:var(--muted);line-height:1.7}
+dialog.unsaved .unsaved-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+dialog::backdrop{background:rgba(15,23,42,.45)}
 </style>
 </head>
 <body>
@@ -87,5 +98,90 @@ pre{white-space:pre-wrap;word-break:break-all;font-size:12px}
   {% endwith %}
   {% block content %}{% endblock %}
 </main>
+
+<dialog id="unsaved-dialog" class="unsaved">
+  <h3>有修改尚未保存</h3>
+  <p>当前页面的配置已经改动，但还没有保存。直接离开会丢失这些修改。</p>
+  <div class="unsaved-actions">
+    <button type="button" data-unsaved="save">立即保存</button>
+    <button type="button" class="secondary" data-unsaved="discard">放弃修改</button>
+    <button type="button" class="secondary" data-unsaved="stay">继续编辑</button>
+  </div>
+</dialog>
+
+<script>
+(function () {
+  var form = document.querySelector('form[data-unsaved]');
+  if (!form) return;
+  var dialog = document.getElementById('unsaved-dialog');
+  var stateEl = document.getElementById('save-state');
+  var dirty = false;
+  var leaving = false;
+  var pending = '';
+
+  function setDirty(value) {
+    dirty = value;
+    if (stateEl) {
+      stateEl.textContent = value ? '有未保存的修改' : '所有修改已保存';
+      stateEl.classList.toggle('dirty', value);
+    }
+  }
+
+  form.addEventListener('input', function () { setDirty(true); });
+  form.addEventListener('change', function () { setDirty(true); });
+
+  // 任何表单提交都算主动离开，不再弹原生确认框
+  document.addEventListener('submit', function (event) {
+    leaving = true;
+    if (event.target !== form) return;
+    var submitter = event.submitter;
+    if (submitter && submitter.getAttribute('data-keep-dirty') === '1') return;
+    setDirty(false);
+  });
+
+  window.addEventListener('beforeunload', function (event) {
+    if (leaving || !dirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+
+  // 站内跳转前拦截：保存 / 放弃 / 继续编辑
+  document.addEventListener('click', function (event) {
+    if (!dirty || leaving) return;
+    var link = event.target.closest('a[href]');
+    if (!link || link.target === '_blank' || link.hasAttribute('download')) return;
+    var url;
+    try { url = new URL(link.href, location.href); } catch (err) { return; }
+    if (url.origin !== location.origin) return;
+    event.preventDefault();
+    pending = url.pathname + url.search + url.hash;
+    if (dialog.showModal) dialog.showModal();
+    else if (window.confirm('有修改尚未保存，确定离开吗？')) { setDirty(false); location.href = pending; }
+  }, true);
+
+  dialog.addEventListener('click', function (event) {
+    var action = event.target.getAttribute('data-unsaved');
+    if (!action) return;
+    if (action === 'stay') {
+      pending = '';
+      dialog.close();
+      return;
+    }
+    dialog.close();
+    if (action === 'discard') {
+      setDirty(false);
+      location.href = pending || '/';
+      return;
+    }
+    // 交给表单自身的 submit 事件去设置 leaving，校验不过时不会误清状态
+    var next = form.querySelector('input[name="_next"]');
+    if (next) next.value = pending;
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.submit();
+  });
+
+  dialog.addEventListener('cancel', function () { pending = ''; });
+})();
+</script>
 </body>
 </html>

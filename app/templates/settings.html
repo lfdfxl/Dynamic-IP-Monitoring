@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 {% block title %}系统设置 - 动态IP监测{% endblock %}
 {% block content %}
-<form method="post">
+<form method="post" id="settings-form" data-unsaved>
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <input type="hidden" name="_settings_form" value="1">
+<input type="hidden" name="_next" value="">
 
 <div class="card">
   <h2>1. fail2ban 白名单</h2>
@@ -30,8 +31,8 @@
   </div>
   <div class="field">
     <label>&nbsp;</label>
-    <button type="submit" class="secondary" formaction="/probe/ipv6" formnovalidate>测试公网 IPv6 探测</button>
-    <div class="hint">仅「公网探测」模式用得上：要求程序所在机器本身有 IPv6 出口。云服务器通常只有 IPv4，点了会直接提示探测失败。</div>
+    <a class="btn secondary" href="/probe/ipv6">测试公网 IPv6 探测</a>
+    <div class="hint">仅「公网探测」模式用得上：要求程序所在机器本身有 IPv6 出口。云服务器通常只有 IPv4，点了会直接提示探测失败。这是独立链接，不会提交本页设置。</div>
   </div>
   <div class="row">
     <div class="field"><label for="jail_name">SSH jail 名称</label><input type="text" id="jail_name" name="jail_name" value="{{ s.jail_name }}"></div>
@@ -40,7 +41,7 @@
   <div class="field">
     <label for="jail_config_path">jail 覆盖配置文件路径</label>
     <input type="text" id="jail_config_path" name="jail_config_path" value="{{ s.jail_config_path }}">
-    <div class="hint">必须为绝对路径，由程序自动生成，重启后依然生效。</div>
+    <div class="hint">必须为绝对路径，由程序自动生成，重启后依然生效。jail.d 下的文件按文件名排序读取，后面的覆盖前面的，所以默认用 <code>zz-</code> 开头，避免被同目录的 <code>sshd.local</code> 之类盖掉。</div>
   </div>
   <div class="panel">
     <div style="font-weight:700;margin-bottom:8px;">端口现状探测（jail: {{ ports.jail }}）</div>
@@ -90,16 +91,20 @@
   </div>
   <div class="row">
     <div class="field"><label for="smtp_user">发件邮箱</label><input type="text" id="smtp_user" name="smtp_user" value="{{ s.smtp_user }}"></div>
-    <div class="field"><label for="smtp_password">授权码 / 应用专用密码</label><input type="password" id="smtp_password" name="smtp_password" value="{{ s.smtp_password }}" autocomplete="off"></div>
+    <div class="field">
+      <label for="smtp_password">授权码 / 应用专用密码</label>
+      <input type="password" id="smtp_password" name="smtp_password" value="" autocomplete="new-password" placeholder="{{ '已设置，留空保持不变' if s.smtp_password else '填写邮箱授权码' }}">
+      <div class="hint">已保存的授权码不会回显到页面，留空即保持不变。</div>
+    </div>
   </div>
   <div class="field">
     <label for="mail_to">收件邮箱</label>
     <textarea id="mail_to" name="mail_to" placeholder="多个邮箱用逗号或换行分隔">{{ s.mail_to }}</textarea>
   </div>
-  <form method="post" action="{{ url_for('test_mail') }}" style="margin-top:10px;">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="secondary small">发送测试邮件</button>
-  </form>
+  <div style="margin-top:10px;">
+    <button type="submit" form="mail-test-form" class="secondary small">发送测试邮件</button>
+    <div class="hint">按已保存的配置发信，不会保存本页修改。</div>
+  </div>
 </div>
 
 <div class="card">
@@ -109,21 +114,31 @@
     <input type="number" id="interval_minutes" name="interval_minutes" min="1" max="1440" value="{{ s.interval_minutes }}">
     <div class="hint">守护模式生效；crontab 部署以 crontab 频率为准。</div>
   </div>
-  <button type="submit">保存设置</button>
 </div>
 </form>
 
+<form id="mail-test-form" method="post" action="{{ url_for('test_mail') }}" hidden>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+</form>
+
 <div class="card">
-  <h2>修改管理员密码</h2>
-  <form method="post" action="{{ url_for('password') }}">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="row">
-      <div class="field"><label for="current_password">当前密码</label><input type="password" id="current_password" name="current_password" required></div>
-      <div class="field"><label for="new_password">新密码（至少 8 位）</label><input type="password" id="new_password" name="new_password" required></div>
-      <div class="field"><label for="confirm">确认新密码</label><input type="password" id="confirm" name="confirm" required></div>
-    </div>
-    <button type="submit">更新密码</button>
-  </form>
+  <details class="fold">
+    <summary>修改管理员密码</summary>
+    <form method="post" action="{{ url_for('password') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="row">
+        <div class="field"><label for="current_password">当前密码</label><input type="password" id="current_password" name="current_password" required></div>
+        <div class="field"><label for="new_password">新密码（至少 8 位）</label><input type="password" id="new_password" name="new_password" required></div>
+        <div class="field"><label for="confirm">确认新密码</label><input type="password" id="confirm" name="confirm" required></div>
+      </div>
+      <button type="submit" class="secondary">更新密码</button>
+    </form>
+  </details>
+</div>
+
+<div class="save-bar">
+  <span class="save-state" id="save-state">所有修改已保存</span>
+  <button type="submit" form="settings-form">保存设置</button>
 </div>
 
 <script>

@@ -67,6 +67,17 @@ def case_db_targets(root: Path) -> None:
     tid2, err = db.save_target({"source": "dns", "host": "b.example.com", "record_type": "A"})
     assert tid2 and tid2 != tid
     assert len(db.list_targets()) == 2
+    # DNS 服务器支持 IP:port 写法，但存储时必须去掉端口，否则 dnspython 无法使用
+    tid3, err = db.save_target(
+        {"source": "dns", "host": "c.example.com", "dns_server": "198.51.100.53:5353"}
+    )
+    assert tid3 and db.get_target(tid3)["dns_server"] == "198.51.100.53", err
+    tid4, err = db.save_target(
+        {"source": "dns", "host": "d.example.com", "dns_server": "[2001:db8::53]:53"}
+    )
+    assert tid4 and db.get_target(tid4)["dns_server"] == "2001:db8::53", err
+    db.delete_target(tid3)
+    db.delete_target(tid4)
     db.set_target_enabled(tid2, False)
     assert len(db.list_targets(enabled_only=True)) == 1
     db.update_target_state(tid, ips=["2001:db8::1"], changed_at="t", checked_at="t")
@@ -112,11 +123,24 @@ def case_db_migration(root: Path) -> None:
                 (key, crypto.encrypt_text(value)),
             )
         conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('last_ip', '192.0.2.4')")
+        for key in ("last_ip_change", "last_check"):
+            conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, '2026-01-01 00:00:00')", (key,))
     db.init_db()
     targets = db.list_targets()
     assert len(targets) == 1 and targets[0]["host"] == "legacy.example.com"
     assert targets[0]["ips"] == ["192.0.2.4"]
     assert db.get_setting("ddns_host") == ""
+    # 旧版单目标时代的全局状态键迁移后必须清掉，不能留成僵尸数据
+    with db.get_conn() as conn:
+        left = [row["key"] for row in conn.execute("SELECT key FROM state") if row["key"] in db.LEGACY_STATE_KEYS]
+    assert not left, left
+    # 旧默认的 jail 文件名会被 sshd.local 覆盖，迁移到 zz- 前缀；自定义路径不动
+    db.set_settings({"jail_config_path": "/etc/fail2ban/jail.d/dynamic-ip.local"})
+    db.init_db()
+    assert db.get_setting("jail_config_path") == "/etc/fail2ban/jail.d/zz-dynamic-ip.local"
+    db.set_settings({"jail_config_path": "/etc/fail2ban/jail.d/custom.local"})
+    db.init_db()
+    assert db.get_setting("jail_config_path") == "/etc/fail2ban/jail.d/custom.local"
     db.init_db()
     assert len(db.list_targets()) == 1
 
@@ -339,6 +363,30 @@ def case_fail2ban(root: Path) -> None:
     assert not errors, errors
     leftovers = list((root / "jail.d").glob("*.tmp"))
     assert not leftovers, leftovers
+    # 同目录有字母序在后的同名 jail 文件时，要提示它会把 ignoreip 盖掉
+    jail_dir = root / "shadow"
+    jail_dir.mkdir()
+    (jail_dir / "sshd.local").write_text("[sshd]\nignoreip = 198.51.100.7\n", encoding="utf-8")
+    shadow_cfg = dict(cfg)
+    shadow_cfg["jail_config_path"] = str(jail_dir / "dynamic-ip.local")
+    r = apply_whitelist(shadow_cfg, ["198.51.100.1"])
+    assert r["ok"] and "注意" in str(r["detail"]) and "sshd.local" in str(r["detail"])
+    # 默认路径排在 sshd.local 之后，不会被覆盖
+    shadow_cfg["jail_config_path"] = str(jail_dir / "zz-dynamic-ip.local")
+    r = apply_whitelist(shadow_cfg, ["198.51.100.1"])
+    assert r["ok"] and "注意" not in str(r["detail"])
+    # 程序生成的旧版配置自动清理；用户手写的同名文件不能动
+    assert not (jail_dir / "dynamic-ip.local").exists()
+    assert (jail_dir / "sshd.local").exists()
+    assert "已清理旧文件" in str(r["detail"])
+    hand_dir = root / "hand"
+    hand_dir.mkdir()
+    (hand_dir / "dynamic-ip.local").write_text("[sshd]\nignoreip = 198.51.100.7\n", encoding="utf-8")
+    hand_cfg = dict(cfg)
+    hand_cfg["jail_config_path"] = str(hand_dir / "zz-dynamic-ip.local")
+    r = apply_whitelist(hand_cfg, ["198.51.100.1"])
+    assert r["ok"] and (hand_dir / "dynamic-ip.local").exists()
+    assert db.DEFAULT_SETTINGS["jail_config_path"].endswith("zz-dynamic-ip.local")
 
 
 def case_ipv6_probe(root: Path) -> None:
@@ -434,8 +482,29 @@ def case_web_flow(root: Path) -> None:
     from app import web as web_module
 
     with mock.patch.object(web_module, "detect_public_ipv6", return_value=("2001:db8::9", "")):
-        client.post("/probe/ipv6", data={"csrf_token": csrf()})
+        assert client.get("/probe/ipv6").status_code == 302  # 独立链接，不提交设置表单
     assert db.get_setting("ipv6_mode") == "exact"
+    # 三个配置页都只在页面底部放一个保存按钮，并带未保存离开提醒
+    for path, form_id in (("/settings", "settings-form"), ("/targets", "target-form"), ("/accounts", "account-form")):
+        html = client.get(path).get_data(as_text=True)
+        assert html.count(f'<button type="submit" form="{form_id}"') == 1, path
+        assert "save-bar" in html and 'id="save-state"' in html, path
+        assert "unsaved-dialog" in html and "data-unsaved" in html, path
+    # 弹窗点「立即保存」后按原目标地址跳转，站外地址一律忽略
+    r = client.post("/settings", data={"csrf_token": csrf(), "_next": "/logs"})
+    assert r.headers["Location"].endswith("/logs")
+    r = client.post("/settings", data={"csrf_token": csrf(), "_next": "//evil.example"})
+    assert r.headers["Location"].endswith("/settings")
+    # 授权码不回显到页面，留空表示保留原值
+    html = client.get("/settings").get_data(as_text=True)
+    assert 'name="smtp_password" value=""' in html and 'id="mail-test-form"' in html
+    assert "formaction" not in html  # 回车只提交设置表单，不会误发测试邮件
+    db.set_settings({"smtp_password": "keep-me"})
+    client.post("/settings", data={"csrf_token": csrf(), "smtp_password": ""})
+    assert db.get_setting("smtp_password") == "keep-me"
+    client.post("/settings", data={"csrf_token": csrf(), "smtp_password": "new-code"})
+    assert db.get_setting("smtp_password") == "new-code"
+    assert "保留最近 10000 条" in client.get("/logs").get_data(as_text=True)
 
 
 def case_monitor(root: Path) -> None:
@@ -475,6 +544,32 @@ def case_monitor(root: Path) -> None:
     with mock.patch.object(monitor, "resolve_dns", return_value=ResolveResult(ips=["2001:db8:1:2::5"])):
         r = monitor.run_once(force=True)
     assert any(str(ip).endswith("/64") for ip in r["whitelist"]["ips"]), r["whitelist"]
+    # 模拟模式记下的白名单不能当成已生效：关掉模拟后即使 IP 没变也要真正写文件
+    jail = root / "jail.d" / "zz-dynamic-ip.local"
+    db.set_settings({"simulate": "1", "ipv6_mode": "exact", "jail_config_path": str(jail)})
+    with mock.patch.object(monitor, "resolve_dns", side_effect=fake_resolve), \
+         mock.patch.object(monitor.dns_providers, "resolve_provider", side_effect=fake_provider):
+        monitor.run_once()
+        assert not jail.exists()
+        db.set_settings({"simulate": "0"})
+        r = monitor.run_once()
+    assert jail.exists() and "模拟模式" not in str(r["whitelist"]["detail"]), r["whitelist"]
+
+
+def case_log_limit(root: Path) -> None:
+    """日志上限 10000：旧触发器要能被升级，超量历史要能被裁掉。"""
+    assert db.LOG_KEEP == 10000
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER IF EXISTS trg_logs_limit")
+        conn.executemany(
+            "INSERT INTO logs(ts, level, message) VALUES (?, ?, ?)",
+            [("2026-01-01 00:00:00", "INFO", "bulk")] * (db.LOG_KEEP + 50),
+        )
+    assert len(db.get_logs(db.LOG_KEEP * 2)) == db.LOG_KEEP + 50
+    db.init_db()  # 重建触发器并把超量部分裁掉
+    assert len(db.get_logs(db.LOG_KEEP * 2)) == db.LOG_KEEP
+    db.add_log("INFO", "after")
+    assert len(db.get_logs(db.LOG_KEEP * 2)) == db.LOG_KEEP
 
 
 def case_stress(root: Path) -> None:
@@ -513,6 +608,7 @@ CASES = {
     "ipv6_probe": case_ipv6_probe,
     "web_flow": case_web_flow,
     "monitor": case_monitor,
+    "log_limit": case_log_limit,
     "stress": case_stress,
 }
 

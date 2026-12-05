@@ -41,8 +41,9 @@
 
 <div class="card" id="editor">
   <h2>{{ '编辑监测目标' if editing else '添加监测目标' }}</h2>
-  <form method="post" action="{{ url_for('target_save') }}">
+  <form method="post" action="{{ url_for('target_save') }}" id="target-form" data-unsaved>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="_next" value="">
     <input type="hidden" name="id" value="{{ editing.id if editing else '' }}">
     <div class="row">
       <div class="field"><label for="label">名称</label><input type="text" id="label" name="label" value="{{ editing.label if editing else '' }}" placeholder="例如 家里宽带"></div>
@@ -88,9 +89,6 @@
         <div class="field"><label for="zone_name">区域名（部分平台需要）</label><input type="text" id="zone_name" name="zone_name" value="{{ editing.zone_name if editing else '' }}" placeholder="Azure / Linode 填主域名"></div>
       </div>
     </div>
-
-    <button type="submit">{{ '保存修改' if editing else '添加目标' }}</button>
-    {% if editing %}<a class="btn secondary" href="{{ url_for('targets') }}">取消编辑</a>{% endif %}
   </form>
 </div>
 
@@ -99,8 +97,16 @@
   <form method="post" action="{{ url_for('check') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label class="checkbox"><input type="checkbox" name="force" value="1"> 强制刷新（即使 IP 未变化也重新应用白名单并发邮件）</label>
-    <button type="submit">立即执行一次监测</button>
+    <button type="submit" class="secondary">立即执行一次监测</button>
   </form>
+</div>
+
+<div class="save-bar">
+  <span class="save-state" id="save-state">所有修改已保存</span>
+  <div class="save-actions">
+    {% if editing %}<a class="btn secondary" href="{{ url_for('targets') }}">取消编辑</a>{% endif %}
+    <button type="submit" form="target-form">{{ '保存修改' if editing else '添加目标' }}</button>
+  </div>
 </div>
 
 <script>

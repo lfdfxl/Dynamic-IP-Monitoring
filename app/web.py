@@ -83,6 +83,14 @@ def login_required(view):
     return wrapped
 
 
+def _next_url(default: str) -> str:
+    """「未保存离开」对话框点保存时带回的目标地址；只接受站内相对路径。"""
+    nxt = request.form.get("_next", "").strip()
+    if nxt.startswith("/") and not nxt.startswith("//") and "\\" not in nxt:
+        return nxt
+    return default
+
+
 @app.route("/")
 def index():
     if not session.get("logged_in"):
@@ -167,7 +175,7 @@ def target_save():
     else:
         db.add_log("INFO", f"监测目标已保存（ID {saved_id}）")
         flash("监测目标已保存", "success")
-    return redirect(url_for("targets"))
+    return redirect(_next_url(url_for("targets")))
 
 
 @app.route("/target/<int:target_id>/toggle", methods=["POST"])
@@ -177,7 +185,9 @@ def target_toggle(target_id: int):
     if target is None:
         flash("监测目标不存在", "error")
     else:
-        db.set_target_enabled(target_id, not target["enabled"])
+        enabled = not target["enabled"]
+        db.set_target_enabled(target_id, enabled)
+        db.add_log("INFO", f"监测目标已{'启用' if enabled else '停用'}（ID {target_id}）")
         flash("已切换启用状态", "success")
     return redirect(url_for("targets"))
 
@@ -232,7 +242,7 @@ def account_save():
     else:
         db.add_log("INFO", f"托管平台账号已保存（ID {saved_id}）")
         flash("账号已保存，凭据加密存储", "success")
-    return redirect(url_for("accounts"))
+    return redirect(_next_url(url_for("accounts")))
 
 
 @app.route("/account/<int:account_id>/delete", methods=["POST"])
@@ -271,6 +281,9 @@ def settings():
                 values["ipv6_prefix_len"] = str(min(max(int(values["ipv6_prefix_len"]), 1), 128))
             except ValueError:
                 values["ipv6_prefix_len"] = str(DEFAULT_IPV6_PREFIX_LEN)
+        # 授权码不回显到页面，留空表示保留原值
+        if "smtp_password" in values and not values["smtp_password"].strip():
+            values.pop("smtp_password")
         db.set_settings(values)
         db.add_log("INFO", "系统设置已更新")
 
@@ -286,11 +299,12 @@ def settings():
         level = "INFO" if result.get("reloaded") else "WARNING"
         db.add_log(level, f"保存设置后应用白名单：{result['detail']}")
         db.set_state("current_ignore", " ".join(result.get("ips", [])))
+        db.set_state("current_ignore_simulated", "1" if result.get("simulated") else "0")
         if not result.get("ok"):
             flash(f"设置已保存，但白名单文件未写入：{result['detail']}", "error")
-        else:
-            flash("设置已保存（敏感信息加密存储）", "success")
-        return redirect(url_for("settings"))
+            return redirect(url_for("settings"))
+        flash("设置已保存（敏感信息加密存储）", "success")
+        return redirect(_next_url(url_for("settings")))
 
     current = db.get_all_settings()
     return render_template(
@@ -302,7 +316,7 @@ def settings():
     )
 
 
-@app.route("/probe/ipv6", methods=["POST"])
+@app.route("/probe/ipv6")
 @login_required
 def probe_ipv6():
     addr, error = detect_public_ipv6()
@@ -351,7 +365,7 @@ def logs():
             db.clear_logs()
             flash("日志已清空", "success")
         return redirect(url_for("logs"))
-    return render_template("logs.html", active="logs", logs=db.get_logs(200))
+    return render_template("logs.html", active="logs", logs=db.get_logs(1000), keep=db.LOG_KEEP)
 
 
 @app.route("/check", methods=["POST"])

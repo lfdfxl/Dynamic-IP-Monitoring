@@ -55,7 +55,6 @@ def run_once(force: bool = False) -> dict[str, Any]:
         return {"status": "error", "message": "未配置监测目标"}
 
     check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    db.set_state("last_check", check_time)
 
     # 账号在主线程预先取好，避免子线程访问线程局部数据库
     accounts: dict[int, dict[str, Any] | None] = {}
@@ -115,7 +114,12 @@ def run_once(force: bool = False) -> dict[str, Any]:
         settings.get("fixed_ips", ""), whitelist_ips, prefix_len if mode != "exact" else 0
     )
     previous_ignore = (db.get_state("current_ignore", "") or "").split()
-    whitelist_changed = sorted(expected_ignore) != sorted(previous_ignore)
+    # 上一次记录来自模拟模式、这次不再模拟时必须重写，否则真实配置文件里是旧内容
+    previous_simulated = db.get_state("current_ignore_simulated", "") == "1"
+    simulate_mode = settings.get("simulate") == "1"
+    whitelist_changed = sorted(expected_ignore) != sorted(previous_ignore) or (
+        previous_simulated and not simulate_mode
+    )
 
     if not changes and not whitelist_changed and not force:
         log("INFO", f"所有目标 IP 未变化（共 {len(all_ips)} 个地址），跳过白名单更新", write_db=False)
@@ -160,11 +164,9 @@ def run_once(force: bool = False) -> dict[str, Any]:
                 target_id, ips=resolved[target_id], changed_at=check_time, checked_at=check_time, error=""
             )
 
+    # 记录本轮结果，并标记是否只是模拟——关掉模拟后据此强制重写真实文件
     db.set_state("current_ignore", " ".join(result.get("ips", [])))
-    db.set_state("last_check", check_time)
-    if changes:
-        db.set_state("last_ip_change", check_time)
-        db.set_state("last_ip", ", ".join(all_ips))
+    db.set_state("current_ignore_simulated", "1" if result.get("simulated") else "0")
 
     if settings.get("mail_enabled") == "1" and changes:
         ok, message = send_update_mail(

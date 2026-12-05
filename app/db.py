@@ -29,7 +29,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ipv6_mode": "exact",            # exact=原地址(/128)；prefix=监测地址按掩码成网段；probe=公网探测地址按掩码成网段
     "ipv6_prefix_len": "64",         # ipv6_mode 非 exact 时使用的掩码长度
     "jail_name": "sshd",
-    "jail_config_path": "/etc/fail2ban/jail.d/dynamic-ip.local",
+    "jail_config_path": "/etc/fail2ban/jail.d/zz-dynamic-ip.local",
     "fail2ban_client": "fail2ban-client",
     "ssh_port": "",
     "write_port": "0",               # 1 = 将 port 写入 jail 配置
@@ -49,6 +49,15 @@ EDITABLE_KEYS = set(DEFAULT_SETTINGS)
 # 旧版单域名配置项，迁移到 targets / provider_accounts 后删除
 LEGACY_KEYS = ("ddns_host", "ip_source", "dnspod_id", "dnspod_token", "dnspod_domain", "dnspod_subdomain")
 
+# 旧的默认文件名会被 jail.d 里字母序在后的 .local（如 sshd.local）覆盖，迁移到 zz- 前缀
+LEGACY_JAIL_PATHS = {"/etc/fail2ban/jail.d/dynamic-ip.local": "/etc/fail2ban/jail.d/zz-dynamic-ip.local"}
+
+# 旧版单目标时代的全局状态键，已有 target_state 表后不再使用，迁移时清掉
+LEGACY_STATE_KEYS = ("last_ip", "last_ip_change", "last_check")
+
+# 日志表保留的记录条数
+LOG_KEEP = 10000
+
 MASK = "••••••"
 
 
@@ -63,7 +72,8 @@ def _db_file() -> Path:
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    # 与 monitor 的日志/邮件时间保持同一种格式，避免页面上出现 2026-12-05T10:20:46
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _connect() -> sqlite3.Connection:
@@ -100,7 +110,7 @@ def _fetch_one(sql: str, args: tuple = ()) -> sqlite3.Row | None:
 
 # ---------------- 初始化与迁移 ----------------
 
-SCHEMA = """
+SCHEMA = f"""
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS admin (
     id            INTEGER PRIMARY KEY CHECK (id = 1),
@@ -123,9 +133,11 @@ CREATE TABLE IF NOT EXISTS logs (
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_logs_id ON logs(id DESC);
-CREATE TRIGGER IF NOT EXISTS trg_logs_limit AFTER INSERT ON logs
+-- 已安装实例的触发器是旧上限，先删后建才能让 LOG_KEEP 生效
+DROP TRIGGER IF EXISTS trg_logs_limit;
+CREATE TRIGGER trg_logs_limit AFTER INSERT ON logs
 BEGIN
-    DELETE FROM logs WHERE id <= (SELECT MAX(id) - 500 FROM logs);
+    DELETE FROM logs WHERE id <= (SELECT MAX(id) - {LOG_KEEP} FROM logs);
 END;
 CREATE TABLE IF NOT EXISTS provider_accounts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -167,6 +179,33 @@ def init_db() -> None:
                     "INSERT INTO settings(key, value) VALUES (?, ?)", (key, encrypt_text(value))
                 )
         _migrate_legacy(conn)
+        _migrate_jail_path(conn)
+        _cleanup_legacy_state(conn)
+        _trim_logs(conn)
+
+
+def _cleanup_legacy_state(conn: sqlite3.Connection) -> None:
+    """删除旧版遗留的全局状态键（必须在 _migrate_legacy 之后，迁移还要读 last_ip）。"""
+    placeholders = ",".join("?" * len(LEGACY_STATE_KEYS))
+    conn.execute(f"DELETE FROM state WHERE key IN ({placeholders})", LEGACY_STATE_KEYS)
+
+
+def _trim_logs(conn: sqlite3.Connection) -> None:
+    """触发器只在插入时裁剪；这里补一次，让已超量的历史日志立刻收敛。"""
+    conn.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) - ? FROM logs)", (LOG_KEEP,))
+
+
+def _migrate_jail_path(conn: sqlite3.Connection) -> None:
+    """把旧默认的 jail 配置文件名换成排序更靠后的名字；自定义路径不动。"""
+    row = conn.execute("SELECT value FROM settings WHERE key = 'jail_config_path'").fetchone()
+    if row is None:
+        return
+    current = (decrypt_text(row["value"]) or "").strip()
+    target = LEGACY_JAIL_PATHS.get(current)
+    if target:
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'jail_config_path'", (encrypt_text(target),)
+        )
 
 
 def _migrate_legacy(conn: sqlite3.Connection) -> None:
@@ -333,14 +372,20 @@ def delete_account(account_id: int) -> None:
 
 # ---------------- 监测目标 ----------------
 
-def _valid_dns_server(value: str) -> bool:
-    value = value.strip().strip("[]")
-    host = value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+def _normalize_dns_server(value: str) -> str:
+    """规范化 DNS 服务器地址，返回纯 IP；支持 [IPv6]:port 与 IPv4:port 写法。
+
+    dnspython 的 nameservers 只接受地址本身，带端口会直接解析失败，所以这里去掉端口。
+    """
+    text = value.strip()
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]
+    elif text.count(":") == 1:
+        text = text.rsplit(":", 1)[0]
     try:
-        ipaddress.ip_address(host)
-        return True
+        return str(ipaddress.ip_address(text))
     except ValueError:
-        return False
+        return ""
 
 
 def validate_target(values: dict[str, Any]) -> tuple[dict[str, str], str]:
@@ -355,8 +400,10 @@ def validate_target(values: dict[str, Any]) -> tuple[dict[str, str], str]:
     if record_type not in RECORD_TYPES:
         return {}, "记录类型只能是 A、AAAA 或 BOTH"
     dns_server = str(values.get("dns_server") or "").strip()
-    if dns_server and not _valid_dns_server(dns_server):
-        return {}, "DNS 服务器必须是一个 IP 地址"
+    if dns_server:
+        dns_server = _normalize_dns_server(dns_server)
+        if not dns_server:
+            return {}, "DNS 服务器必须是一个 IP 地址"
     cleaned: dict[str, str] = {
         "label": str(values.get("label") or "").strip() or host,
         "source": source,

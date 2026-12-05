@@ -30,10 +30,28 @@
   </table>
 </div>
 
+<div class="card">
+  <h2>平台说明</h2>
+  <table>
+    <thead><tr><th>平台</th><th>区域填写</th><th>凭据</th><th>官方文档</th></tr></thead>
+    <tbody>
+      {% for key, spec in providers.items() %}
+      <tr>
+        <td>{{ spec.label }}</td>
+        <td>{{ spec.zone_label }}</td>
+        <td>{{ spec.fields|map(attribute=1)|join('、') }}</td>
+        <td>{% if spec.doc %}<a href="{{ spec.doc }}" target="_blank" rel="noopener">查看</a>{% else %}—{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
 <div class="card" id="editor">
   <h2>{{ '编辑账号' if editing else '添加平台账号' }}</h2>
-  <form method="post" action="{{ url_for('account_save') }}">
+  <form method="post" action="{{ url_for('account_save') }}" id="account-form" data-unsaved>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="_next" value="">
     <input type="hidden" name="id" value="{{ editing.id if editing else '' }}">
     <div class="row">
       <div class="field">
@@ -50,28 +68,15 @@
     <div id="cred-fields"></div>
     <div class="hint" id="zone-label"></div>
     {% if editing %}<div class="hint">留空的凭据字段会保留原值；要清除某项请先删除该账号再重建。</div>{% endif %}
-    <div style="margin-top:14px;">
-      <button type="submit">{{ '保存修改' if editing else '添加账号' }}</button>
-      {% if editing %}<a class="btn secondary" href="{{ url_for('accounts') }}">取消编辑</a>{% endif %}
-    </div>
   </form>
 </div>
 
-<div class="card">
-  <h2>平台说明</h2>
-  <table>
-    <thead><tr><th>平台</th><th>区域填写</th><th>凭据</th><th>官方文档</th></tr></thead>
-    <tbody>
-      {% for key, spec in providers.items() %}
-      <tr>
-        <td>{{ spec.label }}</td>
-        <td>{{ spec.zone_label }}</td>
-        <td>{{ spec.fields|map(attribute=1)|join('、') }}</td>
-        <td>{% if spec.doc %}<a href="{{ spec.doc }}" target="_blank" rel="noopener">查看</a>{% else %}—{% endif %}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+<div class="save-bar">
+  <span class="save-state" id="save-state">所有修改已保存</span>
+  <div class="save-actions">
+    {% if editing %}<a class="btn secondary" href="{{ url_for('accounts') }}">取消编辑</a>{% endif %}
+    <button type="submit" form="account-form">{{ '保存修改' if editing else '添加账号' }}</button>
+  </div>
 </div>
 
 <script>
