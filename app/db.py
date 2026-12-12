@@ -1,13 +1,15 @@
 """SQLite 持久化层：管理员、全局配置、监测目标、托管平台账号、状态与日志。"""
 from __future__ import annotations
 
+import csv
+import io
 import ipaddress
 import json
 import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -133,6 +135,8 @@ CREATE TABLE IF NOT EXISTS logs (
     message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_logs_id ON logs(id DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 -- 已安装实例的触发器是旧上限，先删后建才能让 LOG_KEEP 生效
 DROP TRIGGER IF EXISTS trg_logs_limit;
 CREATE TRIGGER trg_logs_limit AFTER INSERT ON logs
@@ -543,6 +547,27 @@ def update_target_state(
 
 # ---------------- 日志 ----------------
 
+LOG_LEVELS = ("ERROR", "WARNING", "INFO")
+
+# 归一化日志文本：把标签、IP、数字抹平，同类事件才能聚到一起统计
+_RE_LABEL = re.compile(r"\[[^\]]*\]")
+_RE_IPV4 = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,3})?\b")
+_RE_IPV6 = re.compile(r"\b(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\b")
+# 数字两侧只排除数字本身，不能用 \b：\b 在「3s」「502ms」这类写法里不成立。
+# 前一位排除字母，避免把 fail2ban、sha256、v2 这类固定名词拆开。
+_RE_NUM = re.compile(r"(?<![0-9A-Za-z])\d+(?!\d)")
+
+# 事件分类按关键词匹配，顺序敏感：越具体的越靠前
+_EVENT_RULES = (
+    ("解析失败", ("解析失败", "解析异常", "账号不存在", "记录不存在")),
+    ("IP 变化", ("IP 变化",)),
+    ("白名单", ("白名单", "ignoreip", "jail", "fail2ban")),
+    ("邮件通知", ("邮件", "smtp")),
+    ("配置变更", ("设置", "保存", "删除", "启用", "停用", "密码", "账号已")),
+    ("启动停止", ("守护", "启动", "停止", "中断")),
+)
+
+
 def add_log(level: str, message: str) -> None:
     with _write_lock, get_conn() as conn:
         conn.execute(
@@ -553,6 +578,242 @@ def add_log(level: str, message: str) -> None:
 def get_logs(limit: int = 100) -> list[dict[str, str]]:
     rows = _fetch_all("SELECT ts, level, message FROM logs ORDER BY id DESC LIMIT ?", (limit,))
     return [dict(row) for row in rows]
+
+
+def _log_where(level: str = "", keyword: str = "", start: str = "", end: str = "") -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    args: list[Any] = []
+    level = (level or "").strip().upper()
+    if level in LOG_LEVELS:
+        clauses.append("level = ?")
+        args.append(level)
+    keyword = (keyword or "").strip()
+    if keyword:
+        # LIKE 通配符转义，避免用户输入 % 变成全表匹配
+        escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        clauses.append("message LIKE ? ESCAPE '\\'")
+        args.append(f"%{escaped}%")
+    if start:
+        clauses.append("ts >= ?")
+        args.append(start)
+    if end:
+        clauses.append("ts <= ?")
+        args.append(end)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), args
+
+
+def query_logs(
+    level: str = "",
+    keyword: str = "",
+    start: str = "",
+    end: str = "",
+    page: int = 1,
+    per_page: int = 100,
+) -> dict[str, Any]:
+    """按条件分页查询日志，返回 rows/total/page/pages/per_page。"""
+    where, args = _log_where(level, keyword, start, end)
+    total_row = _fetch_one(f"SELECT COUNT(*) AS n FROM logs{where}", tuple(args))
+    total = int(total_row["n"]) if total_row else 0
+
+    per_page = max(20, min(int(per_page or 100), 500))
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = max(1, min(int(page or 1), pages))
+    rows = _fetch_all(
+        f"SELECT id, ts, level, message FROM logs{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*args, per_page, (page - 1) * per_page),
+    )
+    return {
+        "rows": [dict(row) for row in rows],
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "per_page": per_page,
+    }
+
+
+def _event_category(message: str) -> str:
+    text = message.lower()
+    for name, keys in _EVENT_RULES:
+        if any(key.lower() in text for key in keys):
+            return name
+    return "其他"
+
+
+def normalize_log_message(message: str) -> str:
+    """抹掉标签/IP/数字，得到可聚合的事件模板。"""
+    text = _RE_LABEL.sub("[*]", message)
+    text = _RE_IPV4.sub("<ip>", text)
+    text = _RE_IPV6.sub("<ip>", text)
+    text = _RE_NUM.sub("<n>", text)
+    return " ".join(text.split())[:120]
+
+
+def _cluster_events(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """把消息按「分类 + 归一化模板」聚类，返回按次数降序的分组。"""
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        category = _event_category(row["message"])
+        pattern = normalize_log_message(row["message"])
+        key = (category, pattern)
+        item = groups.get(key)
+        if item is None:
+            groups[key] = {
+                "category": category,
+                "pattern": pattern,
+                "count": 1,
+                "first": row["ts"],
+                "last": row["ts"],
+                "sample": row["message"],
+                "level": row["level"],
+            }
+            continue
+        item["count"] += 1
+        if row["ts"] < item["first"]:
+            item["first"] = row["ts"]
+        if row["ts"] > item["last"]:
+            item["last"] = row["ts"]
+        if row["level"] == "ERROR":
+            item["level"] = "ERROR"
+    return sorted(groups.values(), key=lambda item: (-item["count"], item["category"]))
+
+
+def log_stats(days: int = 7) -> dict[str, Any]:
+    """统计与事件分析。days<=0 表示全量范围。"""
+    try:
+        days = int(days)
+    except (TypeError, ValueError):
+        days = 7
+    if days > 365:
+        days = 365
+    since = ""
+    if days > 0:
+        since = (datetime.now() - timedelta(days=days - 1)).strftime("%Y-%m-%d 00:00:00")
+    scope_where = "WHERE ts >= ?" if since else ""
+    scope_args: tuple = (since,) if since else ()
+
+    overall = _fetch_one("SELECT COUNT(*) AS n, MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM logs")
+    scoped = _fetch_one(f"SELECT COUNT(*) AS n FROM logs {scope_where}", scope_args)
+    by_level = {"ERROR": 0, "WARNING": 0, "INFO": 0}
+    for row in _fetch_all(
+        f"SELECT level, COUNT(*) AS n FROM logs {scope_where} GROUP BY level", scope_args
+    ):
+        if row["level"] in by_level:
+            by_level[row["level"]] = int(row["n"])
+
+    # 每日趋势：只取需要的天数，缺口补零，保证图表横轴连续
+    day_map: dict[str, dict[str, int]] = {}
+    for row in _fetch_all(
+        f"SELECT substr(ts, 1, 10) AS day, level, COUNT(*) AS n FROM logs {scope_where} "
+        "GROUP BY day, level",
+        scope_args,
+    ):
+        bucket = day_map.setdefault(row["day"], {"ERROR": 0, "WARNING": 0, "INFO": 0})
+        if row["level"] in bucket:
+            bucket[row["level"]] = int(row["n"])
+
+    span = days if days > 0 else 90  # 「全部」时趋势图仍只画最近 90 天，避免柱宽挤成一条线
+    today = datetime.now()
+    daily: list[dict[str, Any]] = []
+    for offset in range(span - 1, -1, -1):
+        day = (today - timedelta(days=offset)).strftime("%Y-%m-%d")
+        bucket = day_map.get(day, {"ERROR": 0, "WARNING": 0, "INFO": 0})
+        total = bucket["ERROR"] + bucket["WARNING"] + bucket["INFO"]
+        daily.append(
+            {
+                "day": day,
+                "label": day[5:],
+                "error": bucket["ERROR"],
+                "warning": bucket["WARNING"],
+                "info": bucket["INFO"],
+                "total": total,
+            }
+        )
+
+    hours = [0] * 24
+    for row in _fetch_all(
+        f"SELECT substr(ts, 12, 2) AS hour, COUNT(*) AS n FROM logs {scope_where} GROUP BY hour",
+        scope_args,
+    ):
+        try:
+            hours[int(row["hour"])] = int(row["n"])
+        except (TypeError, ValueError):
+            continue
+
+    # 事件分析：只看问题级别，正常 INFO 无需聚合
+    problem_where = "WHERE level IN ('ERROR', 'WARNING')"
+    problem_args: tuple = ()
+    if since:
+        problem_where += " AND ts >= ?"
+        problem_args = (since,)
+    problems = _fetch_all(
+        f"SELECT ts, level, message FROM logs {problem_where} ORDER BY id DESC LIMIT 2000",
+        problem_args,
+    )
+    events = _cluster_events([dict(row) for row in problems])
+    sample_total = sum(item["count"] for item in events)
+    for item in events:
+        item["percent"] = round(item["count"] / sample_total * 100, 1) if sample_total else 0.0
+    events = events[:20]
+
+    ip_where = "WHERE message LIKE '%IP 变化%'"
+    ip_args: tuple = ()
+    if since:
+        ip_where += " AND ts >= ?"
+        ip_args = (since,)
+    ip_events = _fetch_all(
+        f"SELECT ts, message FROM logs {ip_where} ORDER BY id DESC LIMIT 20", ip_args
+    )
+    ip_count_row = _fetch_one(f"SELECT COUNT(*) AS n FROM logs {ip_where}", ip_args)
+
+    last_check_row = _fetch_one(
+        "SELECT MAX(last_check) AS ts FROM target_state WHERE last_check IS NOT NULL"
+    )
+    last_error_row = _fetch_one(
+        "SELECT MAX(ts) AS ts FROM logs WHERE level = 'ERROR'"
+    )
+
+    return {
+        "days": days,
+        "since": since,
+        "trend_span": span,
+        "total": int(overall["n"]) if overall else 0,
+        "first_ts": (overall["first_ts"] if overall else "") or "",
+        "last_ts": (overall["last_ts"] if overall else "") or "",
+        "scope_total": int(scoped["n"]) if scoped else 0,
+        "by_level": by_level,
+        "daily": daily,
+        "max_daily": max((item["total"] for item in daily), default=0),
+        "hours": hours,
+        "max_hour": max(hours, default=0),
+        "events": events,
+        "event_sample": sample_total,
+        "ip_events": [dict(row) for row in ip_events],
+        "ip_count": int(ip_count_row["n"]) if ip_count_row else 0,
+        "last_check": (last_check_row["ts"] if last_check_row else "") or "",
+        "last_error": (last_error_row["ts"] if last_error_row else "") or "",
+    }
+
+
+def _csv_safe(text: str) -> str:
+    """防止 Excel 把 = + - @ 开头的单元格当公式执行。"""
+    value = str(text)
+    return "'" + value if value[:1] in ("=", "+", "-", "@") else value
+
+
+def logs_csv(level: str = "", keyword: str = "", start: str = "", end: str = "", limit: int = 0) -> str:
+    """导出筛选结果为 CSV 文本（带 BOM，Excel 打开不乱码）。"""
+    where, args = _log_where(level, keyword, start, end)
+    sql = f"SELECT ts, level, message FROM logs{where} ORDER BY id DESC"
+    if limit and limit > 0:
+        sql += " LIMIT ?"
+        args = (*args, int(limit))
+    rows = _fetch_all(sql, tuple(args))
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["时间", "级别", "内容"])
+    for row in rows:
+        writer.writerow([row["ts"], row["level"], _csv_safe(row["message"])])
+    return "\ufeff" + buffer.getvalue()
 
 
 def clear_logs() -> None:

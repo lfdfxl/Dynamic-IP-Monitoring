@@ -4,10 +4,11 @@ from __future__ import annotations
 import functools
 import os
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from flask import (
     Flask,
+    Response,
     abort,
     flash,
     redirect,
@@ -357,15 +358,131 @@ def password():
 
 # ---------------- 日志与手动触发 ----------------
 
-@app.route("/logs", methods=["GET", "POST"])
+LOG_DAY_CHOICES = (1, 7, 30, 90, 0)  # 0 = 全部
+CHART_W, CHART_H = 720, 200
+PLOT_X, PLOT_TOP, PLOT_BOTTOM = 34, 12, 162
+
+
+def _build_log_chart(stats: dict) -> dict:
+    """把每日统计换算成 SVG 堆叠柱坐标，模板只管画。"""
+    daily = stats["daily"]
+    peak = max(stats.get("max_daily") or 0, 1)
+    count = max(len(daily), 1)
+    slot = (CHART_W - PLOT_X) / count
+    bar_w = min(max(2.0, slot * 0.62), 46.0)
+    plot_h = PLOT_BOTTOM - PLOT_TOP
+
+    # 日期标签：均匀抽样 + 强制保留最后一天，太近时丢掉倒数第二个避免重叠
+    label_step = 1 if count <= 14 else max(2, (count + 11) // 12)
+    label_idx = set(range(0, count, label_step))
+    label_idx.add(count - 1)
+    others = sorted(i for i in label_idx if i != count - 1)
+    if others and count - 1 - others[-1] < 3:
+        label_idx.discard(others[-1])
+
+    bars = []
+    for index, item in enumerate(daily):
+        h_err = item["error"] / peak * plot_h
+        h_warn = item["warning"] / peak * plot_h
+        h_info = item["info"] / peak * plot_h
+        cursor = PLOT_BOTTOM
+        bar = {
+            "x": round(PLOT_X + index * slot + (slot - bar_w) / 2, 1),
+            "w": round(bar_w, 1),
+            "label": item["label"],
+            "total": item["total"],
+            "show_label": index in label_idx,
+            "label_x": round(PLOT_X + index * slot + slot / 2, 1),
+            "label_anchor": "middle",
+        }
+        # 首尾标签贴边对齐，否则文字会被画布裁掉
+        if count > 1 and index == 0:
+            bar["label_x"], bar["label_anchor"] = PLOT_X, "start"
+        elif count > 1 and index == count - 1:
+            bar["label_x"], bar["label_anchor"] = CHART_W - 4, "end"
+        for key, height in (("info", h_info), ("warning", h_warn), ("error", h_err)):
+            bar[f"y_{key}"] = round(cursor - height, 1)
+            bar[f"h_{key}"] = round(height, 1)
+            cursor -= height
+        bars.append(bar)
+
+    grid = [round(PLOT_BOTTOM - plot_h * ratio, 1) for ratio in (0.25, 0.5, 0.75, 1.0)]
+    hours = [
+        {
+            "hour": index,
+            "count": value,
+            "alpha": round(0.10 + 0.90 * (value / stats["max_hour"]), 2) if stats.get("max_hour") else 0.10,
+        }
+        for index, value in enumerate(stats["hours"])
+    ]
+    return {"bars": bars, "grid": grid, "hours": hours, "view": f"0 0 {CHART_W} {CHART_H}",
+            "plot_x": PLOT_X, "plot_right": CHART_W - 4, "plot_top": PLOT_TOP, "plot_bottom": PLOT_BOTTOM}
+
+
+def _log_range(value: str) -> tuple[int, str]:
+    """把 ?days= 解析成 (天数, 起始时间)；非法值回落到近 7 天，0 表示全部。"""
+    try:
+        days = int(value)
+    except (TypeError, ValueError):
+        days = 7
+    if days not in LOG_DAY_CHOICES:
+        days = 7
+    start = ""
+    if days > 0:
+        start = (datetime.now() - timedelta(days=days - 1)).strftime("%Y-%m-%d 00:00:00")
+    return days, start
+
+
+@app.route("/logs")
 @login_required
 def logs():
-    if request.method == "POST":
-        if request.form.get("action") == "clear":
-            db.clear_logs()
-            flash("日志已清空", "success")
-        return redirect(url_for("logs"))
-    return render_template("logs.html", active="logs", logs=db.get_logs(1000), keep=db.LOG_KEEP)
+    level = request.args.get("level", "").strip().upper()
+    keyword = request.args.get("q", "").strip()[:80]
+    days, start = _log_range(request.args.get("days", "7"))
+    try:
+        page = int(request.args.get("page", "1"))
+    except (TypeError, ValueError):
+        page = 1
+
+    result = db.query_logs(level=level, keyword=keyword, start=start, page=page, per_page=50)
+    stats = db.log_stats(days)
+    return render_template(
+        "logs.html",
+        active="logs",
+        keep=db.LOG_KEEP,
+        level=level,
+        keyword=keyword,
+        days=days,
+        day_choices=((1, "今天"), (7, "近 7 天"), (30, "近 30 天"), (90, "近 90 天"), (0, "全部")),
+        result=result,
+        stats=stats,
+        chart=_build_log_chart(stats),
+    )
+
+
+@app.route("/logs/export")
+@login_required
+def logs_export():
+    level = request.args.get("level", "").strip().upper()
+    keyword = request.args.get("q", "").strip()[:80]
+    _, start = _log_range(request.args.get("days", "7"))
+    content = db.logs_csv(level=level, keyword=keyword, start=start)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    return Response(
+        content,
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="logs-{stamp}.csv"'},
+    )
+
+
+@app.route("/logs/clear", methods=["POST"])
+@login_required
+def logs_clear():
+    if request.form.get("action") == "clear":
+        db.clear_logs()
+        db.add_log("INFO", "运行日志已被手动清空")
+        flash("日志已清空", "success")
+    return redirect(url_for("logs"))
 
 
 @app.route("/check", methods=["POST"])

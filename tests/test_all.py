@@ -504,7 +504,7 @@ def case_web_flow(root: Path) -> None:
     assert db.get_setting("smtp_password") == "keep-me"
     client.post("/settings", data={"csrf_token": csrf(), "smtp_password": "new-code"})
     assert db.get_setting("smtp_password") == "new-code"
-    assert "保留最近 10000 条" in client.get("/logs").get_data(as_text=True)
+    assert "上限 10000" in client.get("/logs").get_data(as_text=True)
 
 
 def case_monitor(root: Path) -> None:
@@ -572,6 +572,66 @@ def case_log_limit(root: Path) -> None:
     assert len(db.get_logs(db.LOG_KEEP * 2)) == db.LOG_KEEP
 
 
+def case_log_analysis(root: Path) -> None:
+    """日志查询、筛选、分页、统计聚类与 CSV 导出。"""
+    from app import web as web_module
+
+    db.clear_logs()
+    for i in range(60):
+        db.add_log("INFO", f"监测目标 wifi-{i} IP 变化：203.0.113.{i} → 203.0.113.{i + 1}")
+    db.add_log("ERROR", "[wifi] 解析失败：DNS server 超时")
+    db.add_log("ERROR", "[home] 解析失败：DNS server 超时")
+    db.add_log("WARNING", "fail2ban 白名单：reload 失败")
+
+    stats = db.log_stats(7)
+    assert stats["scope_total"] == 63, stats["scope_total"]
+    assert stats["by_level"] == {"ERROR": 2, "WARNING": 1, "INFO": 60}, stats["by_level"]
+    assert stats["ip_count"] == 60 and len(stats["ip_events"]) == 20
+    # 同一条错误归到一类：目标名与 IP 都被抹平
+    parse_event = [e for e in stats["events"] if e["category"] == "解析失败"]
+    assert parse_event and parse_event[0]["count"] == 2, stats["events"]
+    assert "<ip>" not in parse_event[0]["pattern"] or "解析失败" in parse_event[0]["pattern"]
+    assert "wifi" not in parse_event[0]["pattern"] and "[*]" in parse_event[0]["pattern"]
+    assert stats["max_daily"] >= 63
+
+    # 归一化细节：量纲数字要抹平，词内数字（fail2ban）不能被拆开
+    assert db.normalize_log_message("[a] 解析失败：timeout 5s") == db.normalize_log_message(
+        "[b] 解析失败：timeout 3s"
+    )
+    assert "fail2ban" in db.normalize_log_message("fail2ban 白名单：reload 失败")
+    assert "<ip>" in db.normalize_log_message("DNS server 192.0.2.53 超时")
+    assert "sha256" in db.normalize_log_message("sha256 校验失败")
+
+    # 级别 / 关键字筛选与分页
+    assert db.query_logs(level="ERROR")["total"] == 2
+    assert db.query_logs(keyword="wifi-7 IP")["total"] == 1
+    assert db.query_logs(keyword="%")["total"] == 0, "LIKE 通配符必须转义"
+    paged = db.query_logs(per_page=20, page=2)
+    assert paged["total"] == 63 and paged["pages"] == 4 and len(paged["rows"]) == 20
+
+    # CSV：带 BOM、表头正确、公式型内容被中和
+    db.add_log("INFO", "=HYPERLINK(1)")
+    csv_text = db.logs_csv(level="INFO")
+    assert csv_text.startswith("\ufeff") and "时间,级别,内容" in csv_text
+    assert "'=HYPERLINK(1)" in csv_text
+
+    client = web_module.app.test_client()
+    db.create_admin("admin", "log-test-123")
+    with client.session_transaction() as sess:
+        sess["logged_in"] = True
+        sess["csrf_token"] = "t"
+    html = client.get("/logs?level=ERROR&days=7&page=1").get_data(as_text=True)
+    assert "事件分析" in html and "每日趋势" in html and "<svg" in html
+    assert 'value="ERROR" selected' in html
+    assert "导出 CSV" in html
+    resp = client.get("/logs/export?level=ERROR&days=7")
+    assert resp.status_code == 200 and "attachment" in resp.headers["Content-Disposition"]
+    # 清空走独立 POST 路由，GET /logs 只读
+    assert client.get("/logs").status_code == 200
+    assert client.post("/logs/clear", data={"csrf_token": "t", "action": "clear"}).status_code == 302
+    assert db.get_logs(10) == [] or db.get_logs(10)[0]["message"] == "运行日志已被手动清空"
+
+
 def case_stress(root: Path) -> None:
     """多线程写同一个数据库文件，验证锁与日志限额。"""
     path = root / "shared.db"
@@ -609,6 +669,7 @@ CASES = {
     "web_flow": case_web_flow,
     "monitor": case_monitor,
     "log_limit": case_log_limit,
+    "log_analysis": case_log_analysis,
     "stress": case_stress,
 }
 
