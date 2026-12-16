@@ -28,11 +28,19 @@ from app.fail2ban import (  # noqa: E402
     parse_ip_list,
 )
 from app.mail_presets import MAIL_PRESETS, preset_by_host  # noqa: E402
+from app import mailer as mailer_mod  # noqa: E402
 from app.mailer import (  # noqa: E402
+    IP_CHECK_SERVICES,
     build_body,
     build_subject,
+    host_identity_preview,
     parse_recipients,
+    public_ip,
+    render_host_name,
+    resolve_ip_check_url,
     send_test_mail,
+    sender_info,
+    test_body,
 )
 
 MAX_WORKERS = max(1, (os.cpu_count() or 2) * 2 // 3)
@@ -313,12 +321,73 @@ def case_mailer(root: Path) -> None:
     changes = [{
         "label": "<script>x</script>", "old": [], "new": ["192.0.2.4"], "source": "dns",
     }]
-    body = build_body(changes, "t", "ok", ["127.0.0.1/8"])
+    body = build_body(changes, "t", "ok", ["127.0.0.1/8"], "203.0.113.77")
     assert "<script>" not in body and "&lt;script&gt;" in body
     assert "192.0.2.4" in body
     assert "脚本" not in body
-    assert "个域名" in build_subject([{"label": "a", "old": [], "new": ["198.51.100.1"]}] * 2)
+    assert "203.0.113.77" in body
+    assert "<img" not in build_body(changes, "t", "ok", [], "<img src=x>")
+    subject = build_subject([{"label": "a", "old": [], "new": ["198.51.100.1"]}], "203.0.113.77")
+    assert "203.0.113.77" in subject
+    assert "个域名" in build_subject(
+        [{"label": "a", "old": [], "new": ["198.51.100.1"]}] * 2, "203.0.113.77"
+    )
+    assert "203.0.113.77" in test_body("203.0.113.77")
+    assert sender_info().strip()
+    # 发信主机标识：接口 IP / 公网探测 / 本机名称
+    assert 3 <= len(IP_CHECK_SERVICES) <= 5
+    assert resolve_ip_check_url({}) == IP_CHECK_SERVICES["ipify"]
+    assert resolve_ip_check_url({"host_ip_check_url": "custom", "host_ip_check_url_custom": "https://x/ip"}) == "https://x/ip"
+    assert resolve_ip_check_url({"host_ip_check_url": "3322"}) == IP_CHECK_SERVICES["3322"]
+    # 命名模板渲染
+    assert render_host_name({"host_name_mode": "fixed", "host_name_fixed": "S1"}, "", "") == "S1"
+    tpl = {"host_name_mode": "template", "host_name_template": "{hostname}-{interface_ip}-{public_ip}"}
+    with mock.patch.object(mailer_mod.socket, "gethostname", return_value="host1"):
+        assert render_host_name(tpl, "10.0.0.1", "1.2.3.4") == "host1-10.0.0.1-1.2.3.4"
+    # 标识来源：固定名称优先，探测失败回退
+    with mock.patch.object(mailer_mod, "interface_ip", return_value="10.0.0.1"), \
+         mock.patch.object(mailer_mod, "public_ip", return_value=("1.2.3.4", "")):
+        assert sender_info({"host_identity_source": "host_name", "host_name_mode": "fixed", "host_name_fixed": "MYHOST"}) == "MYHOST"
+        assert sender_info({"host_identity_source": "public_ip"}) == "1.2.3.4"
+        assert sender_info({"host_identity_source": "interface_ip"}) == "10.0.0.1"
+    # 配置页预览只探测一次公网 IP，且展示与生效值一致
+    with mock.patch.object(mailer_mod, "interface_ip", return_value="10.0.0.1"), \
+         mock.patch.object(mailer_mod, "public_ip", return_value=("1.2.3.4", "")) as pub_probe:
+        preview = host_identity_preview({"host_identity_source": "public_ip"})
+        assert preview["public_ip"] == "1.2.3.4" and preview["effective"] == "1.2.3.4"
+        assert pub_probe.call_count == 1, "预览只应探测一次公网 IP"
+    with mock.patch.object(mailer_mod, "interface_ip", return_value="10.0.0.1"), \
+         mock.patch.object(mailer_mod, "public_ip", return_value=("1.2.3.4", "")) as pub_probe:
+        preview2 = host_identity_preview({
+            "host_identity_source": "host_name", "host_name_mode": "template",
+            "host_name_template": "{public_ip}",
+        })
+        assert preview2["public_ip"] == "1.2.3.4" and "1.2.3.4" in preview2["effective"]
+        assert pub_probe.call_count == 1
+    with mock.patch.object(mailer_mod, "interface_ip", return_value="10.0.0.1"), \
+         mock.patch.object(mailer_mod, "public_ip", return_value=("", "探测失败")):
+        assert sender_info({"host_identity_source": "public_ip"}) == "10.0.0.1"
+    # 默认（老配置）行为：接口 IP
+    with mock.patch.object(mailer_mod, "interface_ip", return_value="10.0.0.1"):
+        assert sender_info({}) == "10.0.0.1"
+    # 探测地址非法协议直接报错
+    assert public_ip({"host_ip_check_url": "custom", "host_ip_check_url_custom": "ftp://x"})[0] == ""
+    # 无效 IP 给出可读错误，而不是异常类名
+    with mock.patch.object(mailer_mod.requests, "get") as fake_get:
+        fake_get.return_value.text = "999.999.999.999"
+        fake_get.return_value.raise_for_status = lambda: None
+        ip, err = public_ip({})
+        assert not ip and "无效" in err and "ValueError" not in err
+    # 模板只用白名单占位符替换，不执行 !r / :格式符
+    with mock.patch.object(mailer_mod.socket, "gethostname", return_value="host1"):
+        weird = render_host_name(
+            {"host_name_mode": "template", "host_name_template": "{hostname!r}-{interface_ip:>8}"},
+            "10.0.0.1", "",
+        )
+        assert "!" not in weird and ">" not in weird
     cfg = dict(db.get_all_settings())
+    assert cfg["host_identity_source"] == "interface_ip"
+    assert cfg["host_ip_check_url"] == "https://api.ipify.org"
     ok, msg = send_test_mail(cfg)
     assert not ok and "配置不完整" in msg
 

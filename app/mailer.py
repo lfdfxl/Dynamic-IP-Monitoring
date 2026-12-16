@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import html
+import re
 import smtplib
+import socket
 import ssl
 from email.header import Header
 from email.mime.multipart import MIMEMultipart
@@ -10,12 +12,26 @@ from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from typing import Any
 
+import ipaddress
+import requests
+
 SENDER_NAME = "动态IP监测"
 
 _STYLE = (
     "font-family: -apple-system, 'Microsoft YaHei', sans-serif; font-size: 14px; color: #222;"
 )
 _TD = "background:#f6f6f6;"
+
+# 内置公网 IP 检测服务（国内外稳定源，仅回显 IPv4 地址）
+IP_CHECK_SERVICES: dict[str, str] = {
+    "ipify": "https://api.ipify.org",
+    "ipinfo": "https://ipinfo.io/ip",
+    "ipify_cn": "https://api.ipify.org/?format=text",
+    "3322": "https://ip.3322.net",
+    "icanhazip": "https://icanhazip.com",
+}
+IP_CHECK_TIMEOUT = 5
+IP_PATTERN = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
 def parse_recipients(text: str) -> list[str]:
@@ -31,12 +47,137 @@ def _format_ips(ips: list[str], first_text: str = "（首次同步）") -> str:
     return html.escape(", ".join(ips)) if ips else first_text
 
 
-def build_subject(changes: list[dict[str, Any]]) -> str:
+def interface_ip() -> str:
+    """取本机出口 IPv4（UDP connect 不发包），失败返回空串。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.5)
+            sock.connect(("223.5.5.5", 53))
+            ip = sock.getsockname()[0]
+            return ip if ip and not ip.startswith("127.") else ""
+    except OSError:
+        return ""
+
+
+def system_hostname() -> str:
+    try:
+        return socket.gethostname() or ""
+    except OSError:
+        return ""
+
+
+def resolve_ip_check_url(settings: dict[str, str]) -> str:
+    """解析要使用的公网 IP 检测地址：custom 时用自定义，否则取内置映射，回退默认值。"""
+    key = (settings.get("host_ip_check_url") or "").strip()
+    if key == "custom":
+        return (settings.get("host_ip_check_url_custom") or "").strip()
+    return IP_CHECK_SERVICES.get(key, IP_CHECK_SERVICES["ipify"])
+
+
+def public_ip(settings: dict[str, str] | None = None) -> tuple[str, str]:
+    """从检测地址查询本机公网 IPv4，返回 (ip, 错误说明)。"""
+    url = resolve_ip_check_url(settings or {})
+    if not url:
+        return "", "未配置公网 IP 检测地址"
+    if not url.startswith(("http://", "https://")):
+        return "", "检测地址必须以 http:// 或 https:// 开头"
+    try:
+        response = requests.get(url, timeout=IP_CHECK_TIMEOUT, headers={"User-Agent": "DynamicIPMonitor/2.0"})
+        response.raise_for_status()
+        text = response.text or ""
+        match = IP_PATTERN.search(text)
+        if not match:
+            return "", "检测地址未返回 IPv4 地址"
+        try:
+            addr = ipaddress.ip_address(match.group(0))
+        except ValueError:
+            return "", "检测地址返回了无效的 IPv4 地址"
+        if addr.version != 4 or addr.is_private:
+            return "", "检测地址返回了非公网 IPv4"
+        return str(addr), ""
+    except Exception as exc:  # noqa: BLE001 页面与邮件都需要可读原因
+        if isinstance(exc, (ValueError, ipaddress.AddressValueError)):
+            return "", "检测地址返回了无效的 IPv4 地址"
+        return "", f"公网 IP 探测失败: {exc.__class__.__name__}"
+
+
+def render_host_name(settings: dict[str, str], iface_ip: str = "", pub_ip: str = "") -> str:
+    """按固定名称或命名模板生成本机名称。模板占位符：hostname/interface_ip/public_ip。"""
+    if (settings.get("host_name_mode") or "fixed") == "fixed":
+        return (settings.get("host_name_fixed") or "").strip()
+    template = (settings.get("host_name_template") or "").strip()
+    if not template:
+        return ""
+    values = {
+        "{hostname}": system_hostname(),
+        "{interface_ip}": iface_ip,
+        "{public_ip}": pub_ip,
+    }
+    # 只替换白名单占位符，避免 .format 执行 !r / :格式符或抛未知键异常
+    for token, value in values.items():
+        template = template.replace(token, value)
+    # 清理其余未识别的 {...} 片段（如 {hostname!r}、{foo}），避免原样出现在邮件里
+    template = re.sub(r"\{[^{}]*\}", "", template)
+    return template.strip()
+
+
+def _resolve(settings: dict[str, str] | None, pub_override: str | None = None) -> str:
+    """按配置解析最终发信主机标识。默认（无配置）行为与旧版一致：出口 IPv4，失败回退主机名。
+
+    pub_override 用于复用已探测到的公网 IP，避免预览页重复请求导致显示不一致。
+    """
+    settings = settings or {}
+    source = (settings.get("host_identity_source") or "interface_ip").strip()
+    iface = interface_ip()
+    need_pub = source == "public_ip" or (
+        source == "host_name" and "{public_ip}" in (settings.get("host_name_template") or "")
+    )
+    pub = pub_override if pub_override is not None else ""
+    if need_pub and not pub:
+        pub, _ = public_ip(settings)
+    if source == "public_ip":
+        if pub:
+            return pub
+        return iface or system_hostname() or "未知主机"
+    if source == "host_name":
+        name = render_host_name(settings, iface, pub)
+        if name:
+            return name
+        return iface or system_hostname() or "未知主机"
+    return iface or system_hostname() or "未知主机"
+
+
+def sender_info(settings: dict[str, str] | None = None) -> str:
+    """返回发信主机标识，兼容旧调用（无参数时保持接口 IP 优先）。"""
+    return _resolve(settings)
+
+
+def host_identity_preview(settings: dict[str, str]) -> dict[str, str]:
+    """配置页预览：返回接口 IP、公网 IP、当前生效标识及探测错误。只探测一次，保证展示一致。"""
+    iface = interface_ip()
+    source = (settings.get("host_identity_source") or "interface_ip").strip()
+    pub = ""
+    error = ""
+    template = settings.get("host_name_template") or ""
+    if source == "public_ip" or (source == "host_name" and "{public_ip}" in template):
+        pub, error = public_ip(settings)
+    return {
+        "source": source,
+        "interface_ip": iface or "未获取到",
+        "public_ip": pub or ("探测失败" if error else "未探测"),
+        "error": error,
+        "effective": _resolve(settings, pub_override=pub),
+    }
+
+
+def build_subject(changes: list[dict[str, Any]], host_label: str = "") -> str:
+    host = (host_label or sender_info()).strip()
+    prefix = f"【{SENDER_NAME}·{host}】"
     if len(changes) == 1:
         change = changes[0]
         tag = "首次同步" if not change["old"] else "已更新"
-        return f"【{SENDER_NAME}】{change['label']} {tag}为 {', '.join(change['new'])}"
-    return f"【{SENDER_NAME}】{len(changes)} 个域名的 IP 已更新"
+        return f"{prefix}{change['label']} {tag}为 {', '.join(change['new'])}"
+    return f"{prefix}{len(changes)} 个域名的 IP 已更新"
 
 
 def build_body(
@@ -44,6 +185,7 @@ def build_body(
     check_time: str,
     whitelist_detail: str,
     ignore_ips: list[str],
+    host_label: str = "",
 ) -> str:
     rows = "".join(
         f"<tr><td style='{_TD}'>{_escape(change['label'])}</td>"
@@ -62,6 +204,7 @@ def build_body(
     {rows}
   </table>
   <table cellpadding="8" cellspacing="0" border="1" style="border-collapse: collapse; border-color: #ddd; margin-top:12px;">
+    <tr><td style="{_TD}">发信主机标识</td><td>{_escape((host_label or sender_info()).strip())}</td></tr>
     <tr><td style="{_TD}">检测时间</td><td>{_escape(check_time)}</td></tr>
     <tr><td style="{_TD}">白名单状态</td><td>{_escape(whitelist_detail)}</td></tr>
   </table>
@@ -71,10 +214,12 @@ def build_body(
 </body></html>"""
 
 
-def test_body() -> str:
+def test_body(host_label: str = "") -> str:
+    host = (host_label or sender_info()).strip()
     return (
         f'<html><body style="{_STYLE}"><h2 style="margin:0 0 12px;">测试邮件</h2>'
         "<p>收到这封邮件说明 SMTP 配置可以正常发信。</p>"
+        f"<p>发信主机标识：<b>{_escape(host)}</b></p>"
         f"<p style='color:#888; font-size:12px;'>{SENDER_NAME}</p></body></html>"
     )
 
@@ -122,8 +267,14 @@ def send_update_mail(
 ) -> tuple[bool, str]:
     if settings.get("mail_enabled") != "1":
         return True, "邮件通知已关闭，本次跳过"
-    return _deliver(settings, build_subject(changes), build_body(changes, check_time, whitelist_detail, ignore_ips))
+    host = sender_info(settings)
+    return _deliver(
+        settings,
+        build_subject(changes, host),
+        build_body(changes, check_time, whitelist_detail, ignore_ips, host),
+    )
 
 
 def send_test_mail(settings: dict[str, str]) -> tuple[bool, str]:
-    return _deliver(settings, f"【{SENDER_NAME}】测试邮件", test_body())
+    host = sender_info(settings)
+    return _deliver(settings, f"【{SENDER_NAME}·{host}】测试邮件", test_body(host))

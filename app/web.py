@@ -23,6 +23,7 @@ from .crypto import DATA_DIR
 from .dns_providers import PROVIDERS
 from .fail2ban import DEFAULT_IPV6_PREFIX_LEN, IPV6_MODES, apply_whitelist
 from .mail_presets import MAIL_PRESETS
+from .mailer import IP_CHECK_SERVICES, host_identity_preview, public_ip
 from .monitor import run_once
 from .port_inspect import inspect_ports
 from .probe import detect_public_ipv6, resolve_ipv6_source
@@ -43,6 +44,9 @@ def _load_secret_key() -> str:
         pass
     return key
 
+
+HOST_ID_SOURCES = ("interface_ip", "public_ip", "host_name")
+HOST_NAME_MODES = ("fixed", "template")
 
 app = Flask(__name__)
 app.secret_key = _load_secret_key()
@@ -282,6 +286,20 @@ def settings():
                 values["ipv6_prefix_len"] = str(min(max(int(values["ipv6_prefix_len"]), 1), 128))
             except ValueError:
                 values["ipv6_prefix_len"] = str(DEFAULT_IPV6_PREFIX_LEN)
+        # 主机标识相关字段做白名单校验，非法值回退默认
+        if "host_identity_source" in values and values["host_identity_source"] not in HOST_ID_SOURCES:
+            values["host_identity_source"] = "interface_ip"
+        if "host_name_mode" in values and values["host_name_mode"] not in HOST_NAME_MODES:
+            values["host_name_mode"] = "fixed"
+        if "host_ip_check_url" in values:
+            if values["host_ip_check_url"] not in IP_CHECK_SERVICES and values["host_ip_check_url"] != "custom":
+                values["host_ip_check_url"] = "ipify"
+        # 自定义检测地址必须是 http(s)，否则探测时只会报误导性错误
+        if values.get("host_ip_check_url") == "custom" and "host_ip_check_url_custom" in values:
+            custom_url = values["host_ip_check_url_custom"].strip()
+            if custom_url and not custom_url.startswith(("http://", "https://")):
+                values["host_ip_check_url_custom"] = ""
+                flash("自定义检测地址需以 http:// 或 https:// 开头，已忽略", "error")
         # 授权码不回显到页面，留空表示保留原值
         if "smtp_password" in values and not values["smtp_password"].strip():
             values.pop("smtp_password")
@@ -314,6 +332,10 @@ def settings():
         s=current,
         ports=inspect_ports(current),
         presets=MAIL_PRESETS,
+        ip_check_services=IP_CHECK_SERVICES,
+        host_id_sources=HOST_ID_SOURCES,
+        host_name_modes=HOST_NAME_MODES,
+        identity=host_identity_preview(current),
     )
 
 
@@ -326,6 +348,17 @@ def probe_ipv6():
     else:
         flash(f"公网 IPv6 探测失败：{error}", "error")
     return redirect(url_for("settings"))
+
+
+@app.route("/probe/public-ip", methods=["POST"])
+@login_required
+def probe_public_ip():
+    addr, error = public_ip(db.get_all_settings())
+    if addr:
+        flash(f"本机公网 IPv4：{addr}", "success")
+    else:
+        flash(f"公网 IP 探测失败：{error}", "error")
+    return redirect(_next_url(url_for("settings")))
 
 
 @app.route("/mail/test", methods=["POST"])

@@ -45,6 +45,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "smtp_password": "",             # 邮箱授权码/应用专用密码，加密存储
     "mail_to": "",                   # 多个收件邮箱，逗号或换行分隔
     "interval_minutes": "5",
+    # 邮件发信主机标识：interface_ip=接口IP，public_ip=公网探测，host_name=本机名称
+    "host_identity_source": "interface_ip",
+    "host_ip_check_url": "https://api.ipify.org",  # 公网 IP 检测地址（内置选项或 custom）
+    "host_ip_check_url_custom": "",               # 自定义检测地址
+    "host_name_mode": "fixed",        # fixed=固定名称，template=命名模板
+    "host_name_fixed": "",            # 手动输入的固定名称
+    "host_name_template": "{hostname} ({interface_ip})",  # 命名模板
 }
 EDITABLE_KEYS = set(DEFAULT_SETTINGS)
 

@@ -101,6 +101,58 @@
     <label for="mail_to">收件邮箱</label>
     <textarea id="mail_to" name="mail_to" placeholder="多个邮箱用逗号或换行分隔">{{ s.mail_to }}</textarea>
   </div>
+
+  <h3>发信主机标识</h3>
+  <p class="hint">用于区分多台服务器发的邮件，显示在主题和正文。当前生效：<b>{{ identity.effective }}</b>　接口 IP：{{ identity.interface_ip }}　公网 IP：{{ identity.public_ip }}</p>
+  <div class="field">
+    <label for="host_identity_source">标识来源</label>
+    <select id="host_identity_source" name="host_identity_source">
+      <option value="interface_ip" {% if s.host_identity_source == 'interface_ip' %}selected{% endif %}>接口 IP（网卡出口地址）</option>
+      <option value="public_ip" {% if s.host_identity_source == 'public_ip' %}selected{% endif %}>公网 IP（检测地址查询）</option>
+      <option value="host_name" {% if s.host_identity_source == 'host_name' %}selected{% endif %}>本机名称</option>
+    </select>
+  </div>
+
+  <div id="public-ip-box">
+    <div class="field">
+      <label for="host_ip_check_url">公网 IP 检测地址</label>
+      <select id="host_ip_check_url" name="host_ip_check_url">
+        {% for key, url in ip_check_services.items() %}
+        <option value="{{ key }}" {% if s.host_ip_check_url == key %}selected{% endif %}>{{ key }} — {{ url }}</option>
+        {% endfor %}
+        <option value="custom" {% if s.host_ip_check_url == 'custom' %}selected{% endif %}>自定义</option>
+      </select>
+      <div class="hint">内置国内外稳定服务，仅回显 IPv4；探测失败自动回退接口 IP。</div>
+    </div>
+    <div class="field" id="custom-url-field">
+      <label for="host_ip_check_url_custom">自定义检测地址</label>
+      <input type="text" id="host_ip_check_url_custom" name="host_ip_check_url_custom" value="{{ s.host_ip_check_url_custom }}" placeholder="https://example.com/myip">
+      <div class="hint">需以 http:// 或 https:// 开头，响应中含公网 IPv4 即可。</div>
+    </div>
+    <div style="margin-bottom:12px;">
+      <button type="submit" form="probe-public-ip-form" class="secondary small">测试公网 IP 探测</button>
+    </div>
+  </div>
+
+  <div id="host-name-box">
+    <div class="field">
+      <label for="host_name_mode">本机名称方式</label>
+      <select id="host_name_mode" name="host_name_mode">
+        <option value="fixed" {% if s.host_name_mode == 'fixed' %}selected{% endif %}>手动输入固定名称</option>
+        <option value="template" {% if s.host_name_mode == 'template' %}selected{% endif %}>命名模板生成</option>
+      </select>
+    </div>
+    <div class="field" id="fixed-name-field">
+      <label for="host_name_fixed">固定名称</label>
+      <input type="text" id="host_name_fixed" name="host_name_fixed" value="{{ s.host_name_fixed }}" placeholder="例如 百度云-主服务器">
+    </div>
+    <div class="field" id="template-name-field">
+      <label for="host_name_template">命名模板</label>
+      <input type="text" id="host_name_template" name="host_name_template" value="{{ s.host_name_template }}" placeholder="{hostname} ({interface_ip})">
+      <div class="hint">占位符：<code>{hostname}</code> 系统主机名、<code>{interface_ip}</code> 接口 IP、<code>{public_ip}</code> 公网 IP。例：<code>{hostname} ({interface_ip})</code></div>
+    </div>
+  </div>
+
   <div style="margin-top:10px;">
     <button type="submit" form="mail-test-form" class="secondary small">发送测试邮件</button>
     <div class="hint">按已保存的配置发信，不会保存本页修改。</div>
@@ -118,6 +170,9 @@
 </form>
 
 <form id="mail-test-form" method="post" action="{{ url_for('test_mail') }}" hidden>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+</form>
+<form id="probe-public-ip-form" method="post" action="{{ url_for('probe_public_ip') }}" hidden>
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 </form>
 
@@ -155,8 +210,27 @@
     help.textContent = spec.help + (spec.doc ? '（' + spec.doc + '）' : '');
   }
   sel.addEventListener('change', applyPreset);
+
+  var source = document.getElementById('host_identity_source');
+  var nameMode = document.getElementById('host_name_mode');
+  var checkUrl = document.getElementById('host_ip_check_url');
+  function toggleBlocks() {
+    var tpl = document.getElementById('host_name_template').value;
+    var needPublic = source.value === 'public_ip' || (source.value === 'host_name' && tpl.indexOf('{public_ip}') >= 0);
+    document.getElementById('public-ip-box').style.display = needPublic ? 'block' : 'none';
+    document.getElementById('host-name-box').style.display = source.value === 'host_name' ? 'block' : 'none';
+    document.getElementById('custom-url-field').style.display = checkUrl.value === 'custom' ? 'block' : 'none';
+    document.getElementById('fixed-name-field').style.display = nameMode.value === 'fixed' ? 'block' : 'none';
+    document.getElementById('template-name-field').style.display = nameMode.value === 'template' ? 'block' : 'none';
+  }
+  source.addEventListener('change', toggleBlocks);
+  nameMode.addEventListener('change', toggleBlocks);
+  checkUrl.addEventListener('change', toggleBlocks);
+  document.getElementById('host_name_template').addEventListener('input', toggleBlocks);
+
   document.addEventListener('DOMContentLoaded', function () {
     if (!document.getElementById('smtp_host').value) applyPreset();
+    toggleBlocks();
   });
 })();
 </script>
