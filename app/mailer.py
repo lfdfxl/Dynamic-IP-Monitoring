@@ -67,11 +67,18 @@ def system_hostname() -> str:
 
 
 def resolve_ip_check_url(settings: dict[str, str]) -> str:
-    """解析要使用的公网 IP 检测地址：custom 时用自定义，否则取内置映射，回退默认值。"""
+    """解析要使用的公网 IP 检测地址：custom 时用自定义，否则取内置映射，回退默认值。
+
+    兼容旧版配置里直接保存 http(s) URL 的情况。
+    """
     key = (settings.get("host_ip_check_url") or "").strip()
     if key == "custom":
         return (settings.get("host_ip_check_url_custom") or "").strip()
-    return IP_CHECK_SERVICES.get(key, IP_CHECK_SERVICES["ipify"])
+    if key in IP_CHECK_SERVICES:
+        return IP_CHECK_SERVICES[key]
+    if key.startswith(("http://", "https://")):
+        return key
+    return IP_CHECK_SERVICES["ipify"]
 
 
 def public_ip(settings: dict[str, str] | None = None) -> tuple[str, str]:

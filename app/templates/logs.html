@@ -1,72 +1,113 @@
 {% extends "base.html" %}
 {% block title %}运行日志 - 动态IP监测{% endblock %}
+{% block page_title %}运行日志{% endblock %}
 
 {% block style %}
-.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px}
-.stat{background:#f9fafb;border:1px solid var(--border);border-radius:8px;padding:12px 14px}
-.stat .k{color:var(--muted);font-size:12px}
-.stat .v{font-size:22px;font-weight:700;line-height:1.35;overflow-wrap:anywhere}
-.stat .v.ts{font-size:14px;font-weight:600}
-.stat .v.err{color:var(--danger)}
-.stat .v.warn{color:#b45309}
-.stat .v.ok{color:var(--ok)}
-.stat .sub{color:var(--muted);font-size:11px;margin-top:2px}
-.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);flex-wrap:wrap;margin-top:6px}
+.logs-chart{width:100%;height:auto;display:block}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);flex-wrap:wrap;margin-top:8px}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
 .heat{display:grid;grid-template-columns:repeat(24,1fr);gap:3px;margin-top:8px}
 .heat .h{height:26px;border-radius:3px;display:flex;align-items:center;justify-content:center;font-size:10px;background:#eef2ff;color:var(--muted)}
 .timeline{list-style:none;padding:0;margin:6px 0 0}
-.timeline li{padding:7px 0;border-bottom:1px dashed var(--border);font-size:13px;word-break:break-all}
+.timeline li{padding:7px 0;border-bottom:1px dashed var(--border);font-size:12.5px;word-break:break-all}
 .timeline li:last-child{border-bottom:0}
-.filters{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
-.filters .field{margin:0;min-width:118px}
 .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:14px;font-size:13px;color:var(--muted);flex-wrap:wrap}
 .pager a,.pager span.pg{padding:4px 10px;border:1px solid var(--border);border-radius:6px;text-decoration:none;color:var(--text);background:#fff}
 .pager span.pg{background:var(--primary);color:#fff;border-color:var(--primary)}
-.pager a.off{color:#cbd5e1;pointer-events:none}
+.pager a:hover{background:#f8fafc;text-decoration:none}
+.pager a.off{color:#cbd5e1;pointer-events:none;background:#f8fafc}
+.event-pattern{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--muted)}
+.event-sample{font-size:12px;margin-top:2px;word-break:break-all}
 @media (max-width:640px){.heat{grid-template-columns:repeat(12,1fr)}}
 {% endblock %}
 
 {% block content %}
-<div class="card">
-  <h2>日志概览{% if days %}（近 {{ days }} 天）{% else %}（全部）{% endif %}</h2>
-  <div class="stats-grid">
-    <div class="stat">
-      <div class="k">范围内日志</div>
-      <div class="v">{{ stats.scope_total }}</div>
-      <div class="sub">全部 {{ stats.total }} 条，上限 {{ keep }}</div>
-    </div>
-    <div class="stat">
-      <div class="k">错误 ERROR</div>
-      <div class="v err">{{ stats.by_level.ERROR }}</div>
-      <div class="sub">{{ '需要关注' if stats.by_level.ERROR else '无错误' }}</div>
-    </div>
-    <div class="stat">
-      <div class="k">警告 WARNING</div>
-      <div class="v warn">{{ stats.by_level.WARNING }}</div>
-      <div class="sub">不影响运行但值得看</div>
-    </div>
-    <div class="stat">
-      <div class="k">IP 变化事件</div>
-      <div class="v ok">{{ stats.ip_count }}</div>
-      <div class="sub">动态地址切换次数</div>
-    </div>
-    <div class="stat">
-      <div class="k">最近一次监测</div>
-      <div class="v ts">{{ stats.last_check or '—' }}</div>
-      <div class="sub">按目标最新检查时间</div>
-    </div>
-    <div class="stat">
-      <div class="k">最近一次错误</div>
-      <div class="v ts {{ 'err' if stats.last_error else 'ok' }}">{{ stats.last_error or '无' }}</div>
-      <div class="sub">历史全部记录</div>
+<div class="card filter-card">
+  <div class="filter-card-row">
+    <form method="get" action="{{ url_for('logs') }}" class="filters">
+      <div class="field">
+        <label for="f-level">级别</label>
+        <select id="f-level" name="level">
+          <option value="" {% if not level %}selected{% endif %}>全部</option>
+          <option value="ERROR" {% if level == 'ERROR' %}selected{% endif %}>ERROR</option>
+          <option value="WARNING" {% if level == 'WARNING' %}selected{% endif %}>WARNING</option>
+          <option value="INFO" {% if level == 'INFO' %}selected{% endif %}>INFO</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="f-days">时间范围</label>
+        <select id="f-days" name="days">
+          {% for value, text in day_choices %}
+          <option value="{{ value }}" {% if days == value %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="field grow">
+        <label for="f-q">关键字</label>
+        <input type="text" id="f-q" name="q" value="{{ keyword }}" placeholder="如 解析失败、白名单、wifi">
+      </div>
+      <button type="submit" class="secondary">筛选</button>
+      {% if level or keyword %}<a class="btn ghost" href="{{ url_for('logs', days=days) }}">清除筛选</a>{% endif %}
+    </form>
+    <div class="filter-actions">
+      <a class="btn secondary" download href="{{ url_for('logs_export', level=level or None, q=keyword or None, days=days) }}">导出 CSV</a>
+      <details class="dropdown danger-menu">
+        <summary class="btn secondary">更多操作</summary>
+        <div class="menu">
+          <div class="menu-label">危险操作</div>
+          <form method="post" action="{{ url_for('logs_clear') }}" onsubmit="return confirm('确定清空全部日志？此操作不可恢复。');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="_next" value="{{ url_for('logs', level=level or None, q=keyword or None, days=days, page=result.page) }}">
+            <button type="submit" name="action" value="clear" class="menu-item danger">清空全部日志</button>
+          </form>
+          <p class="menu-hint">仅清空日志记录，不影响监测目标、白名单和系统设置。</p>
+        </div>
+      </details>
     </div>
   </div>
 </div>
 
-<div class="card">
+<div class="anchor-nav">
+  <a href="#overview">日志概览</a>
+  <a href="#trend">每日趋势</a>
+  <a href="#events">事件分析</a>
+  <a href="#detail">日志明细</a>
+</div>
+
+<section class="card" id="overview">
+  <h2>日志概览{% if days %}（近 {{ days }} 天）{% else %}（全部）{% endif %}</h2>
+  <div class="stat-grid" style="margin-bottom:0;">
+    <div class="stat-card">
+      <div class="k">范围内日志</div>
+      <div class="v">{{ stats.scope_total }}</div>
+      <div class="sub">全部 {{ stats.total }} 条，上限 {{ keep }}</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">错误 ERROR</div>
+      <div class="v {{ 'err' if stats.by_level.ERROR else 'ok' }}">{{ stats.by_level.ERROR }}</div>
+      <div class="sub">{{ '需要关注' if stats.by_level.ERROR else '无错误' }}</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">警告 WARNING</div>
+      <div class="v {{ 'warn' if stats.by_level.WARNING else '' }}">{{ stats.by_level.WARNING }}</div>
+      <div class="sub">不影响运行但值得看</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">IP 变化事件</div>
+      <div class="v ok">{{ stats.ip_count }}</div>
+      <div class="sub">动态地址切换次数</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">最近一次监测</div>
+      <div class="v ts">{{ stats.last_check or '—' }}</div>
+      <div class="sub">按目标最新检查时间</div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="trend">
   <h2>每日趋势（近 {{ stats.trend_span }} 天，按级别堆叠）</h2>
-  <svg viewBox="{{ chart.view }}" style="width:100%;height:auto;display:block;" role="img" aria-label="每日日志数量趋势">
+  <svg class="logs-chart" viewBox="{{ chart.view }}" role="img" aria-label="每日日志数量趋势">
     {% for y in chart.grid %}
     <line x1="{{ chart.plot_x }}" y1="{{ y }}" x2="{{ chart.plot_right }}" y2="{{ y }}" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
     {% endfor %}
@@ -93,41 +134,49 @@
     {% endfor %}
   </div>
   <div class="hint">每格一个小时（0–23 时）。颜色越深、数字越大，说明这个时段发生的事件越多。</div>
-</div>
+</section>
 
-<div class="card">
+<section class="card" id="events">
   <h2>事件分析（同类问题聚类，最多显示 20 类）</h2>
   {% if stats.events %}
-  <table>
-    <thead>
-      <tr>
-        <th style="width:96px;">类型</th>
-        <th style="width:72px;">级别</th>
-        <th style="width:64px;">次数</th>
-        <th style="width:64px;">占比</th>
-        <th style="width:150px;">最近发生</th>
-        <th>事件模板 / 样例</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for e in stats.events %}
-      <tr>
-        <td><span class="tag">{{ e.category }}</span></td>
-        <td><span class="tag" {% if e.level == 'ERROR' %}style="background:#fef2f2;color:#dc2626;"{% else %}style="background:#fffbeb;color:#b45309;"{% endif %}>{{ e.level }}</span></td>
-        <td><strong>{{ e.count }}</strong></td>
-        <td>{{ e.percent }}%</td>
-        <td>{{ e.last }}</td>
-        <td>
-          <div style="font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--muted);">{{ e.pattern }}</div>
-          <div style="font-size:12px;margin-top:2px;word-break:break-all;">{{ e.sample }}</div>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:96px;">类型</th>
+          <th style="width:78px;">级别</th>
+          <th style="width:64px;">次数</th>
+          <th style="width:64px;">占比</th>
+          <th style="width:150px;">最近发生</th>
+          <th>事件模板 / 样例</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in stats.events %}
+        <tr>
+          <td><span class="tag">{{ e.category }}</span></td>
+          <td><span class="tag {{ 'err' if e.level == 'ERROR' else 'warn' }}">{{ e.level }}</span></td>
+          <td><strong>{{ e.count }}</strong></td>
+          <td>{{ e.percent }}%</td>
+          <td class="nowrap">{{ e.last }}</td>
+          <td>
+            <div class="event-pattern">{{ e.pattern }}</div>
+            <div class="event-sample">{{ e.sample }}</div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
   <div class="hint">共分析 {{ stats.event_sample }} 条 ERROR / WARNING 记录。IP、数字、目标名被替换为占位符后再聚类，因此同类事件会合并成一行。</div>
   {% else %}
-  <p class="muted">所选范围内没有 ERROR 或 WARNING 记录。</p>
+  <div class="empty">
+    <div class="empty-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+    </div>
+    <h3>所选范围内没有问题事件</h3>
+    <p>没有 ERROR 或 WARNING 记录，说明运行状态良好。</p>
+  </div>
   {% endif %}
 
   {% if stats.ip_events %}
@@ -140,51 +189,26 @@
     </ul>
   </details>
   {% endif %}
-</div>
+</section>
 
-<div class="card">
+<section class="card" id="detail">
   <h2>日志明细（共 {{ result.total }} 条，第 {{ result.page }} / {{ result.pages }} 页）</h2>
-  <form method="get" action="{{ url_for('logs') }}" class="filters" style="margin-bottom:16px;">
-    <div class="field">
-      <label for="f-level">级别</label>
-      <select id="f-level" name="level">
-        <option value="" {% if not level %}selected{% endif %}>全部</option>
-        <option value="ERROR" {% if level == 'ERROR' %}selected{% endif %}>ERROR</option>
-        <option value="WARNING" {% if level == 'WARNING' %}selected{% endif %}>WARNING</option>
-        <option value="INFO" {% if level == 'INFO' %}selected{% endif %}>INFO</option>
-      </select>
-    </div>
-    <div class="field">
-      <label for="f-days">时间范围</label>
-      <select id="f-days" name="days">
-        {% for value, text in day_choices %}
-        <option value="{{ value }}" {% if days == value %}selected{% endif %}>{{ text }}</option>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th style="width:170px;">时间</th><th style="width:88px;">级别</th><th>内容</th></tr></thead>
+      <tbody>
+        {% for item in result.rows %}
+        <tr>
+          <td class="nowrap">{{ item.ts }}</td>
+          <td><span class="tag {{ 'err' if item.level == 'ERROR' else ('warn' if item.level == 'WARNING' else 'muted') }}">{{ item.level }}</span></td>
+          <td style="word-break:break-all;">{{ item.message }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="3" class="table-empty">{% if level or keyword %}没有匹配当前筛选条件的日志{% else %}暂无日志记录{% endif %}</td></tr>
         {% endfor %}
-      </select>
-    </div>
-    <div class="field" style="flex:1;min-width:200px;">
-      <label for="f-q">关键字</label>
-      <input type="text" id="f-q" name="q" value="{{ keyword }}" placeholder="如 解析失败、白名单、wifi">
-    </div>
-    <div class="field"><label>&nbsp;</label><button type="submit">筛选</button></div>
-    <div class="field"><label>&nbsp;</label><a class="btn secondary" download href="{{ url_for('logs_export', level=level or None, q=keyword or None, days=days) }}">导出 CSV</a></div>
-    {% if level or keyword %}<div class="field"><label>&nbsp;</label><a class="btn secondary" href="{{ url_for('logs', days=days) }}">清除筛选</a></div>{% endif %}
-  </form>
-
-  <table>
-    <thead><tr><th style="width:165px;">时间</th><th style="width:82px;">级别</th><th>内容</th></tr></thead>
-    <tbody>
-      {% for item in result.rows %}
-      <tr>
-        <td style="white-space:nowrap;">{{ item.ts }}</td>
-        <td><span class="tag" {% if item.level == 'ERROR' %}style="background:#fef2f2;color:#dc2626;"{% elif item.level == 'WARNING' %}style="background:#fffbeb;color:#b45309;"{% endif %}>{{ item.level }}</span></td>
-        <td style="word-break:break-all;">{{ item.message }}</td>
-      </tr>
-      {% else %}
-      <tr><td colspan="3" class="muted">没有匹配的日志</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+      </tbody>
+    </table>
+  </div>
 
   <div class="pager">
     <span>每页 {{ result.per_page }} 条，共 {{ result.total }} 条</span>
@@ -194,18 +218,5 @@
     <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('logs', level=level or None, q=keyword or None, days=days, page=result.page + 1) }}">下一页</a>
     <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('logs', level=level or None, q=keyword or None, days=days, page=result.pages) }}">末页</a>
   </div>
-</div>
-
-<div class="card">
-  <h2>操作</h2>
-  <form method="post" action="{{ url_for('check') }}" style="margin-bottom:14px;">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label class="checkbox"><input type="checkbox" name="force" value="1"> 强制刷新（即使 IP 未变化也重新应用白名单并发邮件）</label>
-    <button type="submit">立即执行一次监测</button>
-  </form>
-  <form method="post" action="{{ url_for('logs_clear') }}" onsubmit="return confirm('确定清空全部日志？此操作不可恢复。');">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" name="action" value="clear" class="danger">清空日志</button>
-  </form>
-</div>
+</section>
 {% endblock %}

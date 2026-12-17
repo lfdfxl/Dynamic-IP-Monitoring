@@ -50,11 +50,12 @@ def run_once(force: bool = False) -> dict[str, Any]:
     """执行单轮监测。force=True 时即使 IP 未变化也重新应用白名单并通知。"""
     settings = db.get_all_settings()
     targets = db.list_targets(enabled_only=True)
+    check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # 心跳：无论本轮结果如何都记录最近运行时间，总览页据此展示运行状态
+    db.set_state("last_run_at", check_time)
     if not targets:
         log("ERROR", "未配置任何监测目标，跳过本轮监测")
         return {"status": "error", "message": "未配置监测目标"}
-
-    check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     # 账号在主线程预先取好，避免子线程访问线程局部数据库
     accounts: dict[int, dict[str, Any] | None] = {}

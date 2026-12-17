@@ -29,6 +29,12 @@ from app.fail2ban import (  # noqa: E402
 )
 from app.mail_presets import MAIL_PRESETS, preset_by_host  # noqa: E402
 from app import mailer as mailer_mod  # noqa: E402
+from app.settings_schema import (  # noqa: E402
+    CHECKBOX_KEYS as SCHEMA_CHECKBOX_KEYS,
+    SECTION_META,
+    SETTINGS_SCHEMA,
+    normalize_settings,
+)
 from app.mailer import (  # noqa: E402
     IP_CHECK_SERVICES,
     build_body,
@@ -151,6 +157,21 @@ def case_db_migration(root: Path) -> None:
     assert db.get_setting("jail_config_path") == "/etc/fail2ban/jail.d/custom.local"
     db.init_db()
     assert len(db.list_targets()) == 1
+    # 公网 IP 检测地址：旧版默认存的是 URL，迁移为内置键；自定义 URL 归入 custom；非法值回落 ipify
+    assert db.DEFAULT_SETTINGS["host_ip_check_url"] == "ipify"
+    db.set_settings({"host_ip_check_url": "https://api.ipify.org", "host_ip_check_url_custom": ""})
+    db.init_db()
+    assert db.get_setting("host_ip_check_url") == "ipify"
+    db.set_settings({"host_ip_check_url": "https://example.com/myip", "host_ip_check_url_custom": ""})
+    db.init_db()
+    assert db.get_setting("host_ip_check_url") == "custom"
+    assert db.get_setting("host_ip_check_url_custom") == "https://example.com/myip"
+    db.set_settings({"host_ip_check_url": "3322"})
+    db.init_db()
+    assert db.get_setting("host_ip_check_url") == "3322"
+    db.set_settings({"host_ip_check_url": "not-a-valid-source"})
+    db.init_db()
+    assert db.get_setting("host_ip_check_url") == "ipify"
 
 
 def case_ddns(root: Path) -> None:
@@ -339,6 +360,9 @@ def case_mailer(root: Path) -> None:
     assert resolve_ip_check_url({}) == IP_CHECK_SERVICES["ipify"]
     assert resolve_ip_check_url({"host_ip_check_url": "custom", "host_ip_check_url_custom": "https://x/ip"}) == "https://x/ip"
     assert resolve_ip_check_url({"host_ip_check_url": "3322"}) == IP_CHECK_SERVICES["3322"]
+    # 兼容旧版直接存 URL 的配置与无法识别的历史值
+    assert resolve_ip_check_url({"host_ip_check_url": "https://api.ipify.org"}) == IP_CHECK_SERVICES["ipify"]
+    assert resolve_ip_check_url({"host_ip_check_url": "not-a-key"}) == IP_CHECK_SERVICES["ipify"]
     # 命名模板渲染
     assert render_host_name({"host_name_mode": "fixed", "host_name_fixed": "S1"}, "", "") == "S1"
     tpl = {"host_name_mode": "template", "host_name_template": "{hostname}-{interface_ip}-{public_ip}"}
@@ -387,9 +411,84 @@ def case_mailer(root: Path) -> None:
         assert "!" not in weird and ">" not in weird
     cfg = dict(db.get_all_settings())
     assert cfg["host_identity_source"] == "interface_ip"
-    assert cfg["host_ip_check_url"] == "https://api.ipify.org"
+    assert cfg["host_ip_check_url"] == "ipify"
     ok, msg = send_test_mail(cfg)
     assert not ok and "配置不完整" in msg
+
+
+def case_settings_schema(root: Path) -> None:
+    """SETTINGS_SCHEMA 作为元数据单一来源：键覆盖完整、分组/选项合法，规范化规则正确。"""
+    assert set(SETTINGS_SCHEMA) == set(db.DEFAULT_SETTINGS), "schema 与默认设置键必须一一对应"
+    valid_types = {"text", "textarea", "number", "select", "checkbox", "password"}
+    sections = {spec["section"] for spec in SETTINGS_SCHEMA.values()}
+    assert sections <= set(SECTION_META)
+    assert {key for key, spec in SETTINGS_SCHEMA.items() if spec["type"] == "checkbox"} == set(SCHEMA_CHECKBOX_KEYS)
+    assert SCHEMA_CHECKBOX_KEYS == {"write_port", "simulate", "mail_enabled"}
+    for key, spec in SETTINGS_SCHEMA.items():
+        assert spec["label"].strip(), key
+        assert spec["type"] in valid_types, key
+        if spec["type"] == "number":
+            assert spec["min"] <= spec["max"], key
+        if spec["type"] == "select" and key != "host_ip_check_url":
+            values = [item[0] for item in spec["choices"]]
+            assert values and len(values) == len(set(values)), key
+        if key == "host_ip_check_url":
+            assert "choices" not in spec, "检测地址选项来自 IP_CHECK_SERVICES，避免两处重复维护"
+        if spec["type"] == "checkbox":
+            assert "help" in spec, key
+    assert "fail2ban 白名单" in SECTION_META["whitelist"]["desc"]
+    # 只有监测间隔属于迁出的 monitor 分区
+    assert {key for key, spec in SETTINGS_SCHEMA.items() if spec["section"] == "monitor"} == {"interval_minutes"}
+
+    warnings: list[str] = []
+    defaults = db.DEFAULT_SETTINGS
+    services = IP_CHECK_SERVICES
+    cleaned = normalize_settings(
+        {
+            "fixed_ips": "  10.0.0.1\r\n10.0.0.2  ",
+            "ipv6_mode": "bogus",
+            "ipv6_prefix_len": " 999 ",
+            "simulate": "yes",
+            "write_port": "1",
+            "smtp_port": "not-a-number",
+            "mail_preset": "unknown",
+            "smtp_password": "   ",
+            "host_ip_check_url": "https://api.ipify.org",
+            "unknown_key": "ignored",
+        },
+        defaults,
+        services,
+        warnings.append,
+    )
+    assert "unknown_key" not in cleaned
+    assert cleaned["fixed_ips"] == "10.0.0.1\n10.0.0.2"
+    assert cleaned["ipv6_mode"] == "exact" and cleaned["ipv6_prefix_len"] == "128"
+    assert cleaned["simulate"] == "0" and cleaned["write_port"] == "1"
+    assert cleaned["smtp_port"] == defaults["smtp_port"]  # 非法数字回退默认
+    assert cleaned["mail_preset"] == defaults["mail_preset"]
+    assert "smtp_password" not in cleaned, "空授权码不应覆盖旧值"
+    assert cleaned["host_ip_check_url"] == "ipify"
+    assert not warnings
+    # 非法数字回退到调用方给的当前值（保持已保存配置，而非重置默认）
+    kept = normalize_settings({"interval_minutes": "abc"}, {**defaults, "interval_minutes": "15"}, services)
+    assert kept["interval_minutes"] == "15"
+    assert normalize_settings({"interval_minutes": "99999"}, defaults, services)["interval_minutes"] == "1440"
+    # 自定义 URL：合法保留，未知 URL 自动归入 custom，非法协议清空并告警
+    custom = normalize_settings(
+        {"host_ip_check_url": "https://example.com/ip", "host_ip_check_url_custom": ""}, defaults, services
+    )
+    assert custom["host_ip_check_url"] == "custom"
+    assert custom["host_ip_check_url_custom"] == "https://example.com/ip"
+    warnings.clear()
+    bad = normalize_settings(
+        {"host_ip_check_url": "custom", "host_ip_check_url_custom": "ftp://bad"}, defaults, services, warnings.append
+    )
+    assert bad["host_ip_check_url_custom"] == "" and len(warnings) == 1
+    assert "http://" in warnings[0] and "https://" in warnings[0]
+    keep_secret = normalize_settings({"smtp_password": "secret-code"}, defaults, services)
+    assert keep_secret["smtp_password"] == "secret-code"
+    prefix = normalize_settings({"ipv6_mode": "prefix", "ipv6_prefix_len": "64"}, defaults, services)
+    assert prefix["ipv6_mode"] == "prefix" and prefix["ipv6_prefix_len"] == "64"
 
 
 def case_fail2ban(root: Path) -> None:
@@ -491,9 +590,11 @@ def case_ipv6_probe(root: Path) -> None:
 
 
 def case_web_flow(root: Path) -> None:
+    """页面流程回归：登录落总览、导航与抽屉、就近校验、筛选、设置规范化、密码与日志。"""
     from app.web import app
 
-    db.set_settings({"simulate": "1"})
+    jail_path = str(root / "jail.d" / "zz-dynamic-ip.local")
+    db.set_settings({"simulate": "1", "jail_config_path": jail_path})
     app.config["TESTING"] = True
     client = app.test_client()
 
@@ -511,15 +612,29 @@ def case_web_flow(root: Path) -> None:
     r = client.post(
         "/login", data={"csrf_token": csrf(), "username": "admin", "password": "Pass12345"}
     )
-    assert r.headers["Location"].endswith("/targets")
+    assert r.headers["Location"].endswith("/overview")
+    assert client.get("/").headers["Location"].endswith("/overview")
+
+    # 空状态的总览与引导
+    overview = client.get("/overview").get_data(as_text=True)
+    assert "开始配置你的第一个监测目标" in overview and "当前生效白名单" in overview
     for path, keyword in (
+        ("/overview", "运行状态"),
         ("/targets", "监测目标"),
         ("/accounts", "托管平台账号"),
         ("/settings", "fail2ban 白名单"),
         ("/logs", "运行日志"),
+        ("/account/password", "修改管理员密码"),
     ):
         r = client.get(path)
         assert r.status_code == 200 and keyword in r.get_data(as_text=True), path
+    assert "还没有监测目标" in client.get("/targets").get_data(as_text=True)
+    assert "还没有平台账号" in client.get("/accounts").get_data(as_text=True)
+    targets_html = client.get("/targets").get_data(as_text=True)
+    assert 'class="nav-item active" href="/targets"' in targets_html
+    assert 'href="/accounts"' in targets_html and "托管平台账号" in targets_html
+
+    # 添加目标、账号与托管平台目标
     client.post(
         "/target/save",
         data={"csrf_token": csrf(), "label": "家", "source": "dns", "host": "h.example.com", "record_type": "A"},
@@ -532,16 +647,71 @@ def case_web_flow(root: Path) -> None:
     aid = db.list_accounts()[0]["id"]
     client.post(
         "/target/save",
-        data={"csrf_token": csrf(), "source": "provider", "host": "p.example.com",
+        data={"csrf_token": csrf(), "label": "平台目标", "source": "provider", "host": "p.example.com",
               "record_type": "A", "account_id": aid, "zone": "z"},
     )
     assert len(db.list_targets()) == 2
-    # 只提交部分设置，未提交项应保留
+    overview = client.get("/overview").get_data(as_text=True)
+    assert "家" in overview and "平台目标" in overview and "CF" in overview
+
+    # 列表筛选与空结果状态
+    filtered = client.get("/targets?q=not-exist").get_data(as_text=True)
+    assert "没有匹配的监测目标" in filtered and "重置筛选" in filtered
+    dns_only = client.get("/targets?source=dns&status=enabled").get_data(as_text=True)
+    assert "家" in dns_only and "平台目标" not in dns_only
+    disabled = client.get("/targets?status=disabled").get_data(as_text=True)
+    assert "没有匹配的监测目标" in disabled
+    acc_filtered = client.get("/accounts?provider=dnspod").get_data(as_text=True)
+    assert "没有匹配的平台账号" in acc_filtered
+    # 已停用目标的旧错误不应让总览顶部显示异常
+    db.update_target_state(2, checked_at="2026-12-17 00:00:00", error="停用目标旧错误")
+    db.set_target_enabled(2, False)
+    overview = client.get("/overview").get_data(as_text=True)
+    assert "监测运行正常" in overview and "最近解析失败" not in overview
+    db.set_target_enabled(2, True)
+    db.update_target_state(2, error="")
+
+    # 右侧抽屉：打开时带表单、单一保存按钮与未保存提醒；关闭时不渲染
+    edit_html = client.get("/targets?edit=1").get_data(as_text=True)
+    assert '<aside class="drawer"' in edit_html and 'value="h.example.com"' in edit_html
+    for path, form_id, needle in (
+        ("/settings", "settings-form", None),
+        ("/targets?new=1", "target-form", "添加监测目标"),
+        ("/accounts?new=1", "account-form", "添加平台账号"),
+    ):
+        html = client.get(path).get_data(as_text=True)
+        assert html.count(f'<button type="submit" form="{form_id}"') == 1, path
+        assert "save-bar" in html and 'id="save-state"' in html, path
+        assert "unsaved-dialog" in html and "data-unsaved" in html, path
+        if needle:
+            assert needle in html, path
+    assert '<aside class="drawer"' not in client.get("/targets").get_data(as_text=True)
+    assert '<aside class="drawer"' not in client.get("/accounts").get_data(as_text=True)
+    acc_new_html = client.get("/accounts?new=1").get_data(as_text=True)
+    assert acc_new_html.count('class="provider-fields"') == len(PROVIDERS)
+    assert 'id="f-cloudflare-api_token"' in acc_new_html
+    assert 'name="provider"' in acc_new_html
+
+    # 校验失败时就近提示并保留抽屉与草稿，不落库
+    bad = client.post("/target/save", data={"csrf_token": csrf(), "source": "dns", "host": "bad host", "record_type": "A"})
+    assert bad.status_code == 200
+    bad_html = bad.get_data(as_text=True)
+    assert '<aside class="drawer"' in bad_html and 'class="alert err"' in bad_html and 'value="bad host"' in bad_html
+    assert len(db.list_targets()) == 2
+    bad_acc = client.post(
+        "/account/save", data={"csrf_token": csrf(), "provider": "cloudflare", "label": "空账号", "api_token": ""}
+    )
+    assert bad_acc.status_code == 200
+    assert "至少填写一项凭据" in bad_acc.get_data(as_text=True) and '<aside class="drawer"' in bad_acc.get_data(as_text=True)
+    assert len(db.list_accounts()) == 1
+
+    # 只提交部分设置时，未提交项保留
     db.set_settings({"smtp_host": "smtp.qq.com", "fixed_ips": "10.0.0.9"})
     client.post("/settings", data={"csrf_token": csrf(), "fixed_ips": "10.0.0.8"})
     assert db.get_setting("fixed_ips") == "10.0.0.8"
     assert db.get_setting("smtp_host") == "smtp.qq.com"
     assert client.post("/target/save", data={"label": "no-csrf"}).status_code == 400
+
     # IPv6 白名单方式：非法值回落到 exact，掩码长度收敛到 1..128
     client.post(
         "/settings",
@@ -551,29 +721,119 @@ def case_web_flow(root: Path) -> None:
     from app import web as web_module
 
     with mock.patch.object(web_module, "detect_public_ipv6", return_value=("2001:db8::9", "")):
-        assert client.get("/probe/ipv6").status_code == 302  # 独立链接，不提交设置表单
+        assert client.get("/probe/ipv6").status_code == 302  # 独立请求，不提交设置
     assert db.get_setting("ipv6_mode") == "exact"
-    # 三个配置页都只在页面底部放一个保存按钮，并带未保存离开提醒
-    for path, form_id in (("/settings", "settings-form"), ("/targets", "target-form"), ("/accounts", "account-form")):
-        html = client.get(path).get_data(as_text=True)
-        assert html.count(f'<button type="submit" form="{form_id}"') == 1, path
-        assert "save-bar" in html and 'id="save-state"' in html, path
-        assert "unsaved-dialog" in html and "data-unsaved" in html, path
-    # 弹窗点「立即保存」后按原目标地址跳转，站外地址一律忽略
-    r = client.post("/settings", data={"csrf_token": csrf(), "_next": "/logs"})
-    assert r.headers["Location"].endswith("/logs")
-    r = client.post("/settings", data={"csrf_token": csrf(), "_next": "//evil.example"})
-    assert r.headers["Location"].endswith("/settings")
-    # 授权码不回显到页面，留空表示保留原值
+
+    # 设置页只保留两个分区；监测间隔迁至监测页、密码迁至用户菜单
     html = client.get("/settings").get_data(as_text=True)
+    assert 'id="sec-whitelist"' in html and 'id="sec-mail"' in html
+    assert html.count('class="section-num"') == 2
+    assert 'name="interval_minutes"' not in html and 'name="current_password"' not in html
+    assert "监测间隔在「监测」页工具条调整" in html
+    assert "高级设置（jail 名称、配置文件路径与模拟模式）" in html
     assert 'name="smtp_password" value=""' in html and 'id="mail-test-form"' in html
     assert "formaction" not in html  # 回车只提交设置表单，不会误发测试邮件
+    settings_html = client.get("/targets").get_data(as_text=True)
+    assert "监测间隔" in settings_html and 'name="interval_minutes"' in settings_html
+
+    # 授权码不回显，留空表示保留原值
     db.set_settings({"smtp_password": "keep-me"})
     client.post("/settings", data={"csrf_token": csrf(), "smtp_password": ""})
     assert db.get_setting("smtp_password") == "keep-me"
     client.post("/settings", data={"csrf_token": csrf(), "smtp_password": "new-code"})
     assert db.get_setting("smtp_password") == "new-code"
-    assert "上限 10000" in client.get("/logs").get_data(as_text=True)
+
+    # 检测地址兼容：URL 自动归一为内置键；自定义地址非法协议清空并提示
+    client.post("/settings", data={"csrf_token": csrf(), "host_ip_check_url": "https://api.ipify.org"})
+    assert db.get_setting("host_ip_check_url") == "ipify"
+    warn_resp = client.post(
+        "/settings",
+        data={"csrf_token": csrf(), "host_ip_check_url": "custom", "host_ip_check_url_custom": "ftp://bad"},
+        follow_redirects=True,
+    )
+    assert "自定义检测地址需以 http:// 或 https:// 开头" in warn_resp.get_data(as_text=True)
+    assert db.get_setting("host_ip_check_url_custom") == "" and db.get_setting("host_ip_check_url") == "custom"
+    client.post(
+        "/settings",
+        data={"csrf_token": csrf(), "host_ip_check_url": "ipify", "host_ip_check_url_custom": ""},
+    )
+    assert db.get_setting("host_ip_check_url") == "ipify"
+
+    # 完整设置表单：未勾选复选框显式置 0；按临时绝对路径写入 jail 配置并带 port
+    full = {
+        "csrf_token": csrf(), "_settings_form": "1",
+        "fixed_ips": "10.0.0.8", "ipv6_mode": "prefix", "ipv6_prefix_len": "64",
+        "ssh_port": "12200", "write_port": "1",
+        "jail_name": "sshd", "fail2ban_client": "fail2ban-client", "jail_config_path": jail_path,
+        "mail_enabled": "1", "mail_preset": "qq", "smtp_host": "smtp.qq.com", "smtp_port": "465",
+        "smtp_ssl": "1", "smtp_user": "sender@example.com",
+        "mail_to": "recv@example.com",
+        "host_identity_source": "host_name", "host_ip_check_url": "ipify",
+        "host_ip_check_url_custom": "", "host_name_mode": "fixed", "host_name_fixed": "S1",
+        "host_name_template": "{hostname} ({interface_ip})",
+        # 故意不提交 simulate，验证完整表单会把未勾选复选框置 0
+    }
+    r = client.post("/settings", data=full)
+    assert r.status_code == 302
+    assert db.get_setting("simulate") == "0" and db.get_setting("write_port") == "1"
+    assert db.get_setting("ssh_port") == "12200" and Path(jail_path).exists()
+    jail_text = Path(jail_path).read_text(encoding="utf-8")
+    assert "port = 12200" in jail_text and "ignoreip = " in jail_text
+    assert db.get_setting("smtp_password") == "new-code"
+
+    # 顶栏立即监测：模拟执行并按 _next 返回原页
+    with mock.patch.object(
+        web_module, "run_once",
+        return_value={"status": "changed", "changes": [], "message": "2 个地址", "whitelist": {"detail": "模拟模式"}},
+    ):
+        r = client.post("/check", data={"csrf_token": csrf(), "_next": "/overview"})
+    assert r.headers["Location"].endswith("/overview")
+
+    # 监测间隔从监测页工具条更新；非法值保持当前值，越界收敛
+    r = client.post("/monitor/interval", data={"csrf_token": csrf(), "interval_minutes": "15", "_next": "/targets"})
+    assert r.status_code == 302 and db.get_setting("interval_minutes") == "15"
+    client.post("/monitor/interval", data={"csrf_token": csrf(), "interval_minutes": "not-a-number"})
+    assert db.get_setting("interval_minutes") == "15"
+    client.post("/monitor/interval", data={"csrf_token": csrf(), "interval_minutes": "99999"})
+    assert db.get_setting("interval_minutes") == "1440"
+
+    # 弹窗点「立即保存」后按原目标地址跳转，站外地址一律忽略
+    r = client.post("/settings", data={"csrf_token": csrf(), "_next": "/logs"})
+    assert r.headers["Location"].endswith("/logs")
+    r = client.post("/settings", data={"csrf_token": csrf(), "_next": "//evil.example"})
+    assert r.headers["Location"].endswith("/settings")
+
+    # 用户菜单里的修改密码页面
+    overview = client.get("/overview").get_data(as_text=True)
+    assert "修改密码" in overview and url_for_password_ok(overview)
+    phtml = client.get("/account/password").get_data(as_text=True)
+    assert "修改管理员密码" in phtml and 'name="current_password"' in phtml
+    r = client.post(
+        "/password",
+        data={"csrf_token": csrf(), "current_password": "wrong", "new_password": "NewPass1234", "confirm": "NewPass1234"},
+        follow_redirects=True,
+    )
+    assert "当前密码错误" in r.get_data(as_text=True)
+    r = client.post(
+        "/password",
+        data={"csrf_token": csrf(), "current_password": "Pass12345", "new_password": "NewPass1234", "confirm": "NewPass1234"},
+        follow_redirects=True,
+    )
+    assert "管理员密码已更新" in r.get_data(as_text=True)
+    assert db.verify_admin("admin", "NewPass1234")
+
+    # 日志页：保留原内容与导出/危险操作菜单，清空走后端 POST 并保留 _next
+    logs_html = client.get("/logs").get_data(as_text=True)
+    assert "上限 10000" in logs_html and "清空全部日志" in logs_html
+    assert 'class="dropdown danger-menu"' in logs_html
+    assert "事件分析" in logs_html and "每日趋势" in logs_html
+    r = client.post("/logs/clear", data={"csrf_token": csrf(), "action": "clear", "_next": "/logs?days=30"})
+    assert r.headers["Location"].endswith("/logs?days=30")
+
+
+def url_for_password_ok(html: str) -> bool:
+    """用户菜单中确实有修改密码入口链接。"""
+    return 'href="/account/password"' in html
 
 
 def case_monitor(root: Path) -> None:
@@ -599,9 +859,11 @@ def case_monitor(root: Path) -> None:
         r = monitor.run_once()
         assert r["status"] == "changed" and len(r["changes"]) == 3
         assert set(r["ips"]) == {"203.0.113.1", "2001:db8::1", "198.51.100.1"}
+        assert db.get_state("last_run_at"), "监测心跳 last_run_at 必须写入"
         before = len(db.get_logs(1000))
         r2 = monitor.run_once()
         assert r2["status"] == "unchanged" and len(db.get_logs(1000)) == before
+        assert db.get_state("last_run_at"), "未变化路径也应刷新心跳"
     # 白名单失败不推进状态
     with mock.patch.object(monitor, "resolve_dns", return_value=ResolveResult(ips=["203.0.113.2"])), \
          mock.patch.object(monitor, "apply_whitelist",
@@ -733,6 +995,7 @@ CASES = {
     "ddns": case_ddns,
     "adapters_signing": case_adapters,
     "mailer": case_mailer,
+    "settings_schema": case_settings_schema,
     "fail2ban": case_fail2ban,
     "ipv6_probe": case_ipv6_probe,
     "web_flow": case_web_flow,

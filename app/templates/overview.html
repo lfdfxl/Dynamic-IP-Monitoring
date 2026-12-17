@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}总览 - 动态IP监测{% endblock %}
+{% block page_title %}总览{% endblock %}
+{% block content %}
+<div class="card hero">
+  <div class="hero-inner">
+    <div>
+      <div class="eyebrow">运行状态</div>
+      {% if total_targets == 0 %}
+      <h2>开始配置你的第一个监测目标</h2>
+      <p>添加要盯住的域名或托管平台账号，程序会定时获取最新 IP 并写入 fail2ban 白名单；有变化时自动发邮件通知。</p>
+      {% elif error_targets > 0 %}
+      <h2>有 {{ error_targets }} 个目标最近解析失败</h2>
+      <p>其余 {{ enabled_targets }} 个启用目标仍在运行。解析失败期间会保留上一次的 IP，避免把自己锁在外面；请到监测页查看失败原因。</p>
+      {% else %}
+      <h2>监测运行正常</h2>
+      <p>已启用 {{ enabled_targets }} 个监测目标，当前白名单 {{ whitelist|length }} 条地址；程序每 {{ interval_minutes }} 分钟检查一次 IP 变化。</p>
+      {% endif %}
+    </div>
+    <div class="hero-actions">
+      <a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a>
+      <a class="btn secondary" href="{{ url_for('logs') }}">查看运行日志</a>
+    </div>
+  </div>
+</div>
+
+<div class="stat-grid">
+  <div class="stat-card">
+    <div class="k">监测目标</div>
+    <div class="v">{{ enabled_targets }} <span class="muted" style="font-size:14px;font-weight:500;">/ {{ total_targets }} 个启用</span></div>
+    <div class="sub">{{ accounts_count }} 个托管平台账号 · 每 {{ interval_minutes }} 分钟检查</div>
+  </div>
+  <div class="stat-card">
+    <div class="k">当前白名单</div>
+    <div class="v">{{ whitelist|length }} <span class="muted" style="font-size:14px;font-weight:500;">条地址</span></div>
+    <div class="sub">
+      {% if not whitelist %}尚未生成，等待首次监测
+      {% elif whitelist_simulated %}来自模拟模式记录，未写入 fail2ban
+      {% elif simulate %}模拟模式已开启，不会写入真实配置
+      {% else %}已应用到 fail2ban jail{% endif %}
+    </div>
+  </div>
+  <div class="stat-card">
+    <div class="k">最近运行</div>
+    <div class="v ts">{{ last_run or '尚未运行' }}</div>
+    <div class="sub">最近目标检查：{{ last_check or '—' }}</div>
+  </div>
+  <div class="stat-card {{ 'accent-err' if error_targets > 0 or stats.by_level.ERROR > 0 else '' }}">
+    <div class="k">近 7 天异常</div>
+    <div class="v {{ 'err' if stats.by_level.ERROR > 0 else ('warn' if stats.by_level.WARNING > 0 else 'ok') }}">{{ stats.by_level.ERROR + stats.by_level.WARNING }} <span class="muted" style="font-size:14px;font-weight:500;">条</span></div>
+    <div class="sub">ERROR {{ stats.by_level.ERROR }} · WARNING {{ stats.by_level.WARNING }} · 日志共 {{ stats.scope_total }} 条</div>
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
+      <h2 style="margin:0;">监测目标</h2>
+      <a class="small-text" href="{{ url_for('targets') }}">管理全部 →</a>
+    </div>
+    {% if targets %}
+    <ul class="list">
+      {% for t in targets %}
+      <li class="list-item">
+        <div class="list-main">
+          <div class="list-title">
+            {{ t.label }}
+            <span class="tag {{ 'ok' if t.enabled else 'off' }}">{{ '启用' if t.enabled else '已停用' }}</span>
+            {% if t.last_error %}<span class="tag err">解析失败</span>{% endif %}
+          </div>
+          <div class="list-sub">{{ t.host }} · {{ '托管平台' if t.source == 'provider' else 'DNS 查询' }} · {{ t.record_type }}{% if t.source == 'dns' and t.dns_server %} · DNS {{ t.dns_server }}{% endif %}{% if t.source == 'provider' and t.account_label %} · {{ t.account_label }}{% endif %}</div>
+          {% if t.last_error %}<div class="cell-error">{{ t.last_error }}</div>{% endif %}
+          {% if t.ips %}
+          <div class="chips" style="margin-top:6px;">{% for ip in t.ips %}<span class="chip">{{ ip }}</span>{% endfor %}</div>
+          {% else %}
+          <div class="list-sub">尚未同步到 IP</div>
+          {% endif %}
+        </div>
+        <div class="list-side">{{ t.last_check or '尚未检查' }}</div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% if total_targets > targets|length %}
+    <p class="muted small-text" style="margin:12px 0 0;">仅显示前 {{ targets|length }} 个目标，共 {{ total_targets }} 个。</p>
+    {% endif %}
+    {% else %}
+    <div class="empty">
+      <div class="empty-icon">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6.5L13 18l2.5-6H21"/></svg>
+      </div>
+      <h3>还没有监测目标</h3>
+      <p>先添加一个域名或托管平台账号，程序才会开始检查 IP 变化。</p>
+      <div class="empty-actions"><a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a></div>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
+      <h2 style="margin:0;">最近日志</h2>
+      <a class="small-text" href="{{ url_for('logs') }}">全部日志 →</a>
+    </div>
+    {% if recent_logs %}
+    <ul class="list">
+      {% for item in recent_logs %}
+      <li class="list-item">
+        <div class="list-main">
+          <div class="log-line">
+            <span class="tag {{ 'err' if item.level == 'ERROR' else ('warn' if item.level == 'WARNING' else 'muted') }}">{{ item.level }}</span>
+            <span class="log-msg">{{ item.message }}</span>
+          </div>
+          <div class="list-sub">{{ item.ts }}</div>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <div class="empty">
+      <h3>暂无运行日志</h3>
+      <p>点击右上角「立即监测」或等待守护进程执行一次检查。</p>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
+      <h2 style="margin:0;">当前生效白名单</h2>
+      {% if whitelist_simulated %}<span class="tag warn">模拟模式记录</span>{% elif simulate %}<span class="tag warn">模拟模式</span>{% else %}<span class="tag ok">已应用</span>{% endif %}
+    </div>
+    {% if whitelist %}
+    <div class="chips">
+      {% for ip in whitelist %}<span class="chip">{{ ip }}</span>{% endfor %}
+    </div>
+    <p class="filter-summary">共 {{ whitelist|length }} 条地址（含回环地址），由固定白名单与所有监测目标的当前 IP 合并生成。</p>
+    {% if whitelist_simulated %}
+    <div class="alert err" style="margin:12px 0 0;">这份记录来自模拟模式，实际 fail2ban 配置尚未写入；关闭模拟模式并重新监测后会生成真实配置。</div>
+    {% endif %}
+    {% else %}
+    <div class="empty">
+      <h3>尚未生成白名单</h3>
+      <p>添加监测目标后点击「立即监测」，或在系统设置中保存一次配置即可生成。</p>
+      <div class="empty-actions"><a class="btn secondary" href="{{ url_for('settings') }}">前往系统设置</a></div>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>快捷入口</h2>
+    <div class="quick-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));">
+      <a class="quick-card" href="{{ url_for('targets', new=1) }}">
+        <b>添加监测目标</b>
+        <span>DNS 查询或托管平台 API</span>
+      </a>
+      <a class="quick-card" href="{{ url_for('accounts') }}">
+        <b>平台账号</b>
+        <span>{{ accounts_count }} 个账号，凭据加密存储</span>
+      </a>
+      <a class="quick-card" href="{{ url_for('settings') }}">
+        <b>系统设置</b>
+        <span>白名单策略 · 邮件通知 · 标识来源：{{ identity_source }}</span>
+      </a>
+      <a class="quick-card" href="{{ url_for('logs') }}">
+        <b>运行日志</b>
+        <span>趋势、事件分析与明细</span>
+      </a>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -1,221 +1,294 @@
 {% extends "base.html" %}
 {% block title %}系统设置 - 动态IP监测{% endblock %}
+{% block page_title %}系统设置{% endblock %}
 {% block content %}
+<div class="page-head">
+  <div class="page-head-main">
+    <p style="margin:0;">按功能分为两个分区。监测间隔在「监测」页工具条调整，管理员密码在右上角用户菜单修改。</p>
+  </div>
+</div>
+
+<div class="anchor-nav">
+  <a href="#sec-whitelist">{{ sections.whitelist.title }}</a>
+  <a href="#sec-mail">{{ sections.mail.title }}</a>
+</div>
+
 <form method="post" id="settings-form" data-unsaved>
-<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<input type="hidden" name="_settings_form" value="1">
-<input type="hidden" name="_next" value="">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="_settings_form" value="1">
+  <input type="hidden" name="_next" value="">
 
-<div class="card">
-  <h2>1. fail2ban 白名单</h2>
-  <div class="field">
-    <label for="fixed_ips">固定 IP 白名单</label>
-    <textarea id="fixed_ips" name="fixed_ips" placeholder="每行一个 IP 或 CIDR&#10;192.0.2.1&#10;198.51.100.0/24">{{ s.fixed_ips }}</textarea>
-    <div class="hint">每行一个；程序会自动加入本机回环地址，并追加所有监测目标的当前 IP。</div>
-  </div>
-  <div class="row">
-    <div class="field">
-      <label for="ipv6_mode">IPv6 白名单方式</label>
-      <select id="ipv6_mode" name="ipv6_mode">
-        <option value="exact" {% if s.ipv6_mode != 'prefix' and s.ipv6_mode != 'probe' %}selected{% endif %}>精确地址（原样放行，IPv6 即 /128）</option>
-        <option value="prefix" {% if s.ipv6_mode == 'prefix' %}selected{% endif %}>监测地址 + 掩码 → 整个网段</option>
-        <option value="probe" {% if s.ipv6_mode == 'probe' %}selected{% endif %}>公网探测地址 + 掩码 → 整个网段</option>
-      </select>
-      <div class="hint">家庭宽带没开 NAT6 时，每台设备各有一个 IPv6，只放行路由器出口地址会把其它设备挡在外面，这时选「网段」。</div>
+  <section class="card" id="sec-whitelist">
+    <div class="section-head">
+      <span class="section-num">01</span>
+      <div>
+        <h2>{{ sections.whitelist.title }}</h2>
+        <p>{{ sections.whitelist.desc }}</p>
+      </div>
     </div>
-    <div class="field">
-      <label for="ipv6_prefix_len">IPv6 掩码长度</label>
-      <input type="number" id="ipv6_prefix_len" name="ipv6_prefix_len" value="{{ s.ipv6_prefix_len }}" min="1" max="128">
-      <div class="hint">通常填 64。运营商按 /56 或 /60 分配时填对应值；填得比实际分配短会放行更多地址。</div>
-    </div>
-  </div>
-  <div class="field">
-    <label>&nbsp;</label>
-    <a class="btn secondary" href="/probe/ipv6">测试公网 IPv6 探测</a>
-    <div class="hint">仅「公网探测」模式用得上：要求程序所在机器本身有 IPv6 出口。云服务器通常只有 IPv4，点了会直接提示探测失败。这是独立链接，不会提交本页设置。</div>
-  </div>
-  <div class="row">
-    <div class="field"><label for="jail_name">SSH jail 名称</label><input type="text" id="jail_name" name="jail_name" value="{{ s.jail_name }}"></div>
-    <div class="field"><label for="fail2ban_client">fail2ban-client 路径</label><input type="text" id="fail2ban_client" name="fail2ban_client" value="{{ s.fail2ban_client }}"></div>
-  </div>
-  <div class="field">
-    <label for="jail_config_path">jail 覆盖配置文件路径</label>
-    <input type="text" id="jail_config_path" name="jail_config_path" value="{{ s.jail_config_path }}">
-    <div class="hint">必须为绝对路径，由程序自动生成，重启后依然生效。jail.d 下的文件按文件名排序读取，后面的覆盖前面的，所以默认用 <code>zz-</code> 开头，避免被同目录的 <code>sshd.local</code> 之类盖掉。</div>
-  </div>
-  <div class="panel">
-    <div style="font-weight:700;margin-bottom:8px;">端口现状探测（jail: {{ ports.jail }}）</div>
-    <div><span class="k">sshd 实际监听端口</span><span class="v" style="color:#c0392b;">{{ ports.sshd_port or '未探测到' }}</span> <span class="hint" style="display:inline;">来源：{{ ports.sshd_source }}</span></div>
-    <div><span class="k">fail2ban 默认端口</span><span class="v">{{ ports.f2b_default or '未探测到' }}</span> <span class="hint" style="display:inline;">（jail.conf）</span></div>
-    <div><span class="k">fail2ban 当前生效端口</span><span class="v">{{ ports.f2b_effective or '未探测到' }}</span> <span class="hint" style="display:inline;">来源：{{ ports.f2b_source or '无' }}</span></div>
-    {% if ports.f2b_details %}
-    <div class="hint" style="margin-top:6px;">逐文件配置：{% for item in ports.f2b_details %}<code>{{ item.file }}={{ item.port }}</code> {% endfor %}</div>
-    {% endif %}
-    <div class="advice {{ ports.advice.level }}"><b>建议：</b>{{ ports.advice.text }}</div>
-  </div>
-  <div class="row">
-    <div class="field"><label for="ssh_port">SSH 端口（仅用于 fail2ban 封禁，可选）</label><input type="text" id="ssh_port" name="ssh_port" value="{{ s.ssh_port }}" placeholder="{{ ports.sshd_port or '留空表示不覆盖' }}"></div>
-    <div class="field">
-      <label>&nbsp;</label>
-      <label class="checkbox"><input type="checkbox" name="write_port" value="1" {% if s.write_port == '1' %}checked{% endif %}> 将 SSH 端口写入 jail 配置</label>
-      <div class="hint">它不会改变 sshd 监听端口（由 sshd_config 决定）。如已在 sshd.local / jail.local 配过 port，请勿勾选。</div>
-    </div>
-  </div>
-  <label class="checkbox"><input type="checkbox" name="simulate" value="1" {% if s.simulate == '1' %}checked{% endif %}> 模拟模式（不写 fail2ban 配置、不执行命令）</label>
-</div>
 
-<div class="card">
-  <h2>2. 邮件通知</h2>
-  <label class="checkbox"><input type="checkbox" name="mail_enabled" value="1" {% if s.mail_enabled == '1' %}checked{% endif %}> IP 变化时发送通知邮件</label>
-  <div class="row">
     <div class="field">
-      <label for="mail_preset">邮箱服务商</label>
-      <select id="mail_preset" name="mail_preset">
-        {% for key, spec in presets.items() %}
-        <option value="{{ key }}" {% if s.mail_preset == key %}selected{% endif %}>{{ spec.label }}</option>
+      <label for="fixed_ips">{{ schema.fixed_ips.label }}</label>
+      <textarea id="fixed_ips" name="fixed_ips" placeholder="{{ schema.fixed_ips.placeholder }}">{{ s.fixed_ips }}</textarea>
+      {% if schema.fixed_ips.help %}<div class="hint">{{ schema.fixed_ips.help|safe }}</div>{% endif %}
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="ipv6_mode">{{ schema.ipv6_mode.label }}</label>
+        <select id="ipv6_mode" name="ipv6_mode">
+          {% for value, text in schema.ipv6_mode.choices %}
+          <option value="{{ value }}" {% if s.ipv6_mode == value %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+        {% if schema.ipv6_mode.help %}<div class="hint">{{ schema.ipv6_mode.help|safe }}</div>{% endif %}
+      </div>
+      <div class="field">
+        <label for="ipv6_prefix_len">{{ schema.ipv6_prefix_len.label }}</label>
+        <input type="number" id="ipv6_prefix_len" name="ipv6_prefix_len" value="{{ s.ipv6_prefix_len }}" min="1" max="128">
+        {% if schema.ipv6_prefix_len.help %}<div class="hint">{{ schema.ipv6_prefix_len.help|safe }}</div>{% endif %}
+      </div>
+    </div>
+
+    <div class="inline-action">
+      <button type="submit" form="probe-ipv6-form" class="secondary small">测试公网 IPv6 探测</button>
+      <span class="hint">仅「公网探测」模式用得上；要求程序所在机器本身有 IPv6 出口，独立请求不会提交本页设置。</span>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="ssh_port">{{ schema.ssh_port.label }}</label>
+        <input type="text" id="ssh_port" name="ssh_port" value="{{ s.ssh_port }}" placeholder="{{ schema.ssh_port.placeholder }}">
+        {% if schema.ssh_port.help %}<div class="hint">{{ schema.ssh_port.help|safe }}</div>{% endif %}
+      </div>
+      <div class="field">
+        <label class="check-card" style="margin-bottom:0;">
+          <input type="checkbox" name="write_port" value="1" {% if s.write_port == '1' %}checked{% endif %}>
+          <span>
+            <b>{{ schema.write_port.label }}</b>
+            {% if schema.write_port.help %}<small>{{ schema.write_port.help|safe }}</small>{% endif %}
+          </span>
+        </label>
+      </div>
+    </div>
+
+    <details class="fold" style="margin:4px 0 18px;">
+      <summary>查看当前生效状态（sshd / fail2ban 端口探测）</summary>
+      <div class="panel">
+        <div><span class="k">sshd 实际监听端口</span><span class="v" style="color:#c0392b;">{{ ports.sshd_port or '未探测到' }}</span> <span class="hint" style="display:inline;">来源：{{ ports.sshd_source }}</span></div>
+        <div><span class="k">fail2ban 默认端口</span><span class="v">{{ ports.f2b_default or '未探测到' }}</span> <span class="hint" style="display:inline;">（jail.conf）</span></div>
+        <div><span class="k">fail2ban 当前生效端口</span><span class="v">{{ ports.f2b_effective or '未探测到' }}</span> <span class="hint" style="display:inline;">来源：{{ ports.f2b_source or '无' }}</span></div>
+        {% if ports.f2b_details %}
+        <div class="hint" style="margin-top:6px;">逐文件配置：{% for item in ports.f2b_details %}<code>{{ item.file }}={{ item.port }}</code> {% endfor %}</div>
+        {% endif %}
+        <div class="advice {{ ports.advice.level }}"><b>建议：</b>{{ ports.advice.text }}</div>
+      </div>
+    </details>
+
+    <details class="fold" style="border-top:1px solid var(--border);padding-top:16px;">
+      <summary>高级设置（jail 名称、配置文件路径与模拟模式）</summary>
+      <div class="row">
+        <div class="field">
+          <label for="jail_name">{{ schema.jail_name.label }}</label>
+          <input type="text" id="jail_name" name="jail_name" value="{{ s.jail_name }}">
+        </div>
+        <div class="field">
+          <label for="fail2ban_client">{{ schema.fail2ban_client.label }}</label>
+          <input type="text" id="fail2ban_client" name="fail2ban_client" value="{{ s.fail2ban_client }}">
+        </div>
+      </div>
+      <div class="field">
+        <label for="jail_config_path">{{ schema.jail_config_path.label }}</label>
+        <input type="text" id="jail_config_path" name="jail_config_path" value="{{ s.jail_config_path }}">
+        {% if schema.jail_config_path.help %}<div class="hint">{{ schema.jail_config_path.help|safe }}</div>{% endif %}
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label class="check-card" style="margin-bottom:0;">
+          <input type="checkbox" name="simulate" value="1" {% if s.simulate == '1' %}checked{% endif %}>
+          <span>
+            <b>{{ schema.simulate.label }}</b>
+            {% if schema.simulate.help %}<small>{{ schema.simulate.help|safe }}</small>{% endif %}
+          </span>
+        </label>
+      </div>
+    </details>
+  </section>
+
+  <section class="card" id="sec-mail">
+    <div class="section-head">
+      <span class="section-num">02</span>
+      <div>
+        <h2>{{ sections.mail.title }}</h2>
+        <p>{{ sections.mail.desc }}</p>
+      </div>
+    </div>
+
+    <label class="check-card">
+      <input type="checkbox" name="mail_enabled" value="1" {% if s.mail_enabled == '1' %}checked{% endif %}>
+      <span>
+        <b>{{ schema.mail_enabled.label }}</b>
+        {% if schema.mail_enabled.help %}<small>{{ schema.mail_enabled.help|safe }}</small>{% endif %}
+      </span>
+    </label>
+
+    <div class="row">
+      <div class="field">
+        <label for="mail_preset">{{ schema.mail_preset.label }}</label>
+        <select id="mail_preset" name="mail_preset">
+          {% for key, spec in presets.items() %}
+          <option value="{{ key }}" {% if s.mail_preset == key %}selected{% endif %}>{{ spec.label }}</option>
+          {% endfor %}
+        </select>
+        {% if schema.mail_preset.help %}<div class="hint">{{ schema.mail_preset.help|safe }}</div>{% endif %}
+        <div class="hint" id="preset-help"></div>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="smtp_host">{{ schema.smtp_host.label }}</label>
+        <input type="text" id="smtp_host" name="smtp_host" value="{{ s.smtp_host }}" placeholder="{{ schema.smtp_host.placeholder }}">
+      </div>
+      <div class="field">
+        <label for="smtp_port">{{ schema.smtp_port.label }}</label>
+        <input type="number" id="smtp_port" name="smtp_port" value="{{ s.smtp_port }}" min="1" max="65535" placeholder="{{ schema.smtp_port.placeholder }}">
+      </div>
+      <div class="field">
+        <label for="smtp_ssl">{{ schema.smtp_ssl.label }}</label>
+        <select id="smtp_ssl" name="smtp_ssl">
+          {% for value, text in schema.smtp_ssl.choices %}
+          <option value="{{ value }}" {% if s.smtp_ssl == value %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="smtp_user">{{ schema.smtp_user.label }}</label>
+        <input type="text" id="smtp_user" name="smtp_user" value="{{ s.smtp_user }}" placeholder="{{ schema.smtp_user.placeholder }}">
+      </div>
+      <div class="field">
+        <label for="smtp_password">{{ schema.smtp_password.label }}</label>
+        <input type="password" id="smtp_password" name="smtp_password" value="" autocomplete="new-password" placeholder="{{ '已设置，留空保持不变' if s.smtp_password else schema.smtp_password.placeholder }}">
+        {% if schema.smtp_password.help %}<div class="hint">{{ schema.smtp_password.help|safe }}</div>{% endif %}
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="mail_to">{{ schema.mail_to.label }}</label>
+      <textarea id="mail_to" name="mail_to" placeholder="{{ schema.mail_to.placeholder }}">{{ s.mail_to }}</textarea>
+      {% if schema.mail_to.help %}<div class="hint">{{ schema.mail_to.help|safe }}</div>{% endif %}
+    </div>
+
+    <h3>发信主机标识</h3>
+    <div class="panel">
+      <div class="id-preview" style="margin-bottom:0;">
+        <div><span class="k">当前生效标识</span><span class="v">{{ identity.effective }}</span></div>
+        <div class="muted small-text">接口 IP：{{ identity.interface_ip }} · 公网 IP：{{ identity.public_ip }}{% if identity.error %}（{{ identity.error }}）{% endif %}</div>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="host_identity_source">{{ schema.host_identity_source.label }}</label>
+      <select id="host_identity_source" name="host_identity_source">
+        {% for value, text in schema.host_identity_source.choices %}
+        <option value="{{ value }}" {% if s.host_identity_source == value %}selected{% endif %}>{{ text }}</option>
         {% endfor %}
       </select>
-      <div class="hint" id="preset-help"></div>
+      {% if schema.host_identity_source.help %}<div class="hint">{{ schema.host_identity_source.help|safe }}</div>{% endif %}
     </div>
-  </div>
-  <div class="row">
-    <div class="field"><label for="smtp_host">SMTP 服务器</label><input type="text" id="smtp_host" name="smtp_host" value="{{ s.smtp_host }}"></div>
-    <div class="field"><label for="smtp_port">SMTP 端口</label><input type="number" id="smtp_port" name="smtp_port" value="{{ s.smtp_port }}"></div>
-    <div class="field">
-      <label for="smtp_ssl">加密方式</label>
-      <select id="smtp_ssl" name="smtp_ssl">
-        <option value="1" {% if s.smtp_ssl == '1' %}selected{% endif %}>SSL/TLS（465）</option>
-        <option value="0" {% if s.smtp_ssl == '0' %}selected{% endif %}>STARTTLS（587）</option>
-      </select>
-    </div>
-  </div>
-  <div class="row">
-    <div class="field"><label for="smtp_user">发件邮箱</label><input type="text" id="smtp_user" name="smtp_user" value="{{ s.smtp_user }}"></div>
-    <div class="field">
-      <label for="smtp_password">授权码 / 应用专用密码</label>
-      <input type="password" id="smtp_password" name="smtp_password" value="" autocomplete="new-password" placeholder="{{ '已设置，留空保持不变' if s.smtp_password else '填写邮箱授权码' }}">
-      <div class="hint">已保存的授权码不会回显到页面，留空即保持不变。</div>
-    </div>
-  </div>
-  <div class="field">
-    <label for="mail_to">收件邮箱</label>
-    <textarea id="mail_to" name="mail_to" placeholder="多个邮箱用逗号或换行分隔">{{ s.mail_to }}</textarea>
-  </div>
 
-  <h3>发信主机标识</h3>
-  <p class="hint">用于区分多台服务器发的邮件，显示在主题和正文。当前生效：<b>{{ identity.effective }}</b>　接口 IP：{{ identity.interface_ip }}　公网 IP：{{ identity.public_ip }}</p>
-  <div class="field">
-    <label for="host_identity_source">标识来源</label>
-    <select id="host_identity_source" name="host_identity_source">
-      <option value="interface_ip" {% if s.host_identity_source == 'interface_ip' %}selected{% endif %}>接口 IP（网卡出口地址）</option>
-      <option value="public_ip" {% if s.host_identity_source == 'public_ip' %}selected{% endif %}>公网 IP（检测地址查询）</option>
-      <option value="host_name" {% if s.host_identity_source == 'host_name' %}selected{% endif %}>本机名称</option>
-    </select>
-  </div>
+    <div id="public-ip-box">
+      <div class="field">
+        <label for="host_ip_check_url">{{ schema.host_ip_check_url.label }}</label>
+        <select id="host_ip_check_url" name="host_ip_check_url">
+          {% for key, url in ip_check_services.items() %}
+          <option value="{{ key }}" {% if s.host_ip_check_url == key %}selected{% endif %}>{{ key }} — {{ url }}</option>
+          {% endfor %}
+          <option value="custom" {% if s.host_ip_check_url == 'custom' %}selected{% endif %}>自定义</option>
+        </select>
+        {% if schema.host_ip_check_url.help %}<div class="hint">{{ schema.host_ip_check_url.help|safe }}</div>{% endif %}
+      </div>
+      <div class="field" id="custom-url-field">
+        <label for="host_ip_check_url_custom">{{ schema.host_ip_check_url_custom.label }}</label>
+        <input type="text" id="host_ip_check_url_custom" name="host_ip_check_url_custom" value="{{ s.host_ip_check_url_custom }}" placeholder="{{ schema.host_ip_check_url_custom.placeholder }}">
+        {% if schema.host_ip_check_url_custom.help %}<div class="hint">{{ schema.host_ip_check_url_custom.help|safe }}</div>{% endif %}
+      </div>
+      <div class="inline-action">
+        <button type="submit" form="probe-public-ip-form" class="secondary small">测试公网 IP 探测</button>
+        <span class="hint">按已保存的配置探测，不会保存本页修改。</span>
+      </div>
+    </div>
 
-  <div id="public-ip-box">
-    <div class="field">
-      <label for="host_ip_check_url">公网 IP 检测地址</label>
-      <select id="host_ip_check_url" name="host_ip_check_url">
-        {% for key, url in ip_check_services.items() %}
-        <option value="{{ key }}" {% if s.host_ip_check_url == key %}selected{% endif %}>{{ key }} — {{ url }}</option>
-        {% endfor %}
-        <option value="custom" {% if s.host_ip_check_url == 'custom' %}selected{% endif %}>自定义</option>
-      </select>
-      <div class="hint">内置国内外稳定服务，仅回显 IPv4；探测失败自动回退接口 IP。</div>
+    <div id="host-name-box">
+      <div class="field">
+        <label for="host_name_mode">{{ schema.host_name_mode.label }}</label>
+        <select id="host_name_mode" name="host_name_mode">
+          {% for value, text in schema.host_name_mode.choices %}
+          <option value="{{ value }}" {% if s.host_name_mode == value %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="field" id="fixed-name-field">
+        <label for="host_name_fixed">{{ schema.host_name_fixed.label }}</label>
+        <input type="text" id="host_name_fixed" name="host_name_fixed" value="{{ s.host_name_fixed }}" placeholder="{{ schema.host_name_fixed.placeholder }}">
+      </div>
+      <div class="field" id="template-name-field">
+        <label for="host_name_template">{{ schema.host_name_template.label }}</label>
+        <input type="text" id="host_name_template" name="host_name_template" value="{{ s.host_name_template }}" placeholder="{{ schema.host_name_template.placeholder }}">
+        {% if schema.host_name_template.help %}<div class="hint">{{ schema.host_name_template.help|safe }}</div>{% endif %}
+      </div>
     </div>
-    <div class="field" id="custom-url-field">
-      <label for="host_ip_check_url_custom">自定义检测地址</label>
-      <input type="text" id="host_ip_check_url_custom" name="host_ip_check_url_custom" value="{{ s.host_ip_check_url_custom }}" placeholder="https://example.com/myip">
-      <div class="hint">需以 http:// 或 https:// 开头，响应中含公网 IPv4 即可。</div>
-    </div>
-    <div style="margin-bottom:12px;">
-      <button type="submit" form="probe-public-ip-form" class="secondary small">测试公网 IP 探测</button>
-    </div>
-  </div>
 
-  <div id="host-name-box">
-    <div class="field">
-      <label for="host_name_mode">本机名称方式</label>
-      <select id="host_name_mode" name="host_name_mode">
-        <option value="fixed" {% if s.host_name_mode == 'fixed' %}selected{% endif %}>手动输入固定名称</option>
-        <option value="template" {% if s.host_name_mode == 'template' %}selected{% endif %}>命名模板生成</option>
-      </select>
+    <div class="inline-action" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border);">
+      <button type="submit" form="mail-test-form" class="secondary small">发送测试邮件</button>
+      <span class="hint">按已保存的配置发信，不会保存本页修改。</span>
     </div>
-    <div class="field" id="fixed-name-field">
-      <label for="host_name_fixed">固定名称</label>
-      <input type="text" id="host_name_fixed" name="host_name_fixed" value="{{ s.host_name_fixed }}" placeholder="例如 百度云-主服务器">
-    </div>
-    <div class="field" id="template-name-field">
-      <label for="host_name_template">命名模板</label>
-      <input type="text" id="host_name_template" name="host_name_template" value="{{ s.host_name_template }}" placeholder="{hostname} ({interface_ip})">
-      <div class="hint">占位符：<code>{hostname}</code> 系统主机名、<code>{interface_ip}</code> 接口 IP、<code>{public_ip}</code> 公网 IP。例：<code>{hostname} ({interface_ip})</code></div>
-    </div>
-  </div>
-
-  <div style="margin-top:10px;">
-    <button type="submit" form="mail-test-form" class="secondary small">发送测试邮件</button>
-    <div class="hint">按已保存的配置发信，不会保存本页修改。</div>
-  </div>
-</div>
-
-<div class="card">
-  <h2>3. 运行参数</h2>
-  <div class="field">
-    <label for="interval_minutes">监测间隔（分钟）</label>
-    <input type="number" id="interval_minutes" name="interval_minutes" min="1" max="1440" value="{{ s.interval_minutes }}">
-    <div class="hint">守护模式生效；crontab 部署以 crontab 频率为准。</div>
-  </div>
-</div>
+  </section>
 </form>
 
 <form id="mail-test-form" method="post" action="{{ url_for('test_mail') }}" hidden>
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="_next" value="{{ current_path }}">
 </form>
 <form id="probe-public-ip-form" method="post" action="{{ url_for('probe_public_ip') }}" hidden>
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="_next" value="{{ current_path }}">
 </form>
-
-<div class="card">
-  <details class="fold">
-    <summary>修改管理员密码</summary>
-    <form method="post" action="{{ url_for('password') }}">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <div class="row">
-        <div class="field"><label for="current_password">当前密码</label><input type="password" id="current_password" name="current_password" required></div>
-        <div class="field"><label for="new_password">新密码（至少 8 位）</label><input type="password" id="new_password" name="new_password" required></div>
-        <div class="field"><label for="confirm">确认新密码</label><input type="password" id="confirm" name="confirm" required></div>
-      </div>
-      <button type="submit" class="secondary">更新密码</button>
-    </form>
-  </details>
-</div>
+<form id="probe-ipv6-form" method="get" action="{{ url_for('probe_ipv6') }}" hidden></form>
 
 <div class="save-bar">
   <span class="save-state" id="save-state">所有修改已保存</span>
-  <button type="submit" form="settings-form">保存设置</button>
+  <div class="save-actions">
+    <button type="submit" form="settings-form">保存设置</button>
+  </div>
 </div>
 
 <script>
 (function () {
   var presets = {{ presets|tojson }};
-  var sel = document.getElementById('mail_preset');
+  var preset = document.getElementById('mail_preset');
   var help = document.getElementById('preset-help');
+  var smtpHost = document.getElementById('smtp_host');
   function applyPreset() {
-    var spec = presets[sel.value];
+    var spec = presets[preset.value];
     if (!spec) return;
-    document.getElementById('smtp_host').value = spec.host;
-    document.getElementById('smtp_port').value = spec.port;
-    document.getElementById('smtp_ssl').value = spec.ssl ? '1' : '0';
+    if (spec.host) {
+      smtpHost.value = spec.host;
+      document.getElementById('smtp_port').value = spec.port;
+      document.getElementById('smtp_ssl').value = spec.ssl ? '1' : '0';
+    }
     help.textContent = spec.help + (spec.doc ? '（' + spec.doc + '）' : '');
   }
-  sel.addEventListener('change', applyPreset);
+  preset.addEventListener('change', applyPreset);
 
   var source = document.getElementById('host_identity_source');
   var nameMode = document.getElementById('host_name_mode');
   var checkUrl = document.getElementById('host_ip_check_url');
+  var hostTemplate = document.getElementById('host_name_template');
   function toggleBlocks() {
-    var tpl = document.getElementById('host_name_template').value;
+    var tpl = hostTemplate.value;
     var needPublic = source.value === 'public_ip' || (source.value === 'host_name' && tpl.indexOf('{public_ip}') >= 0);
     document.getElementById('public-ip-box').style.display = needPublic ? 'block' : 'none';
     document.getElementById('host-name-box').style.display = source.value === 'host_name' ? 'block' : 'none';
@@ -226,12 +299,10 @@
   source.addEventListener('change', toggleBlocks);
   nameMode.addEventListener('change', toggleBlocks);
   checkUrl.addEventListener('change', toggleBlocks);
-  document.getElementById('host_name_template').addEventListener('input', toggleBlocks);
+  hostTemplate.addEventListener('input', toggleBlocks);
 
-  document.addEventListener('DOMContentLoaded', function () {
-    if (!document.getElementById('smtp_host').value) applyPreset();
-    toggleBlocks();
-  });
+  if (!smtpHost.value) applyPreset();
+  toggleBlocks();
 })();
 </script>
 {% endblock %}

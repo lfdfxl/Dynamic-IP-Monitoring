@@ -47,7 +47,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "interval_minutes": "5",
     # 邮件发信主机标识：interface_ip=接口IP，public_ip=公网探测，host_name=本机名称
     "host_identity_source": "interface_ip",
-    "host_ip_check_url": "https://api.ipify.org",  # 公网 IP 检测地址（内置选项或 custom）
+    "host_ip_check_url": "ipify",     # 公网 IP 检测来源（IP_CHECK_SERVICES 的键，或 custom）
     "host_ip_check_url_custom": "",               # 自定义检测地址
     "host_name_mode": "fixed",        # fixed=固定名称，template=命名模板
     "host_name_fixed": "",            # 手动输入的固定名称
@@ -191,6 +191,7 @@ def init_db() -> None:
                 )
         _migrate_legacy(conn)
         _migrate_jail_path(conn)
+        _migrate_host_ip_check_url(conn)
         _cleanup_legacy_state(conn)
         _trim_logs(conn)
 
@@ -217,6 +218,43 @@ def _migrate_jail_path(conn: sqlite3.Connection) -> None:
         conn.execute(
             "UPDATE settings SET value = ? WHERE key = 'jail_config_path'", (encrypt_text(target),)
         )
+
+
+def _migrate_host_ip_check_url(conn: sqlite3.Connection) -> None:
+    """旧版默认直接把检测地址 URL 存在 host_ip_check_url 里；迁移成内置键或 custom。
+
+    兼容三种历史值：内置服务的 URL、自定义 http(s) URL、其它非法值（回退 ipify）。
+    """
+    row = conn.execute("SELECT value FROM settings WHERE key = 'host_ip_check_url'").fetchone()
+    if row is None:
+        return
+    from .mailer import IP_CHECK_SERVICES
+
+    current = (decrypt_text(row["value"]) or "").strip()
+    if current in IP_CHECK_SERVICES or current == "custom":
+        return
+    reverse = {url: key for key, url in IP_CHECK_SERVICES.items()}
+    custom_url = ""
+    if current in reverse:
+        target = reverse[current]
+    elif current.startswith(("http://", "https://")):
+        target, custom_url = "custom", current
+    else:
+        target = "ipify" if "ipify" in IP_CHECK_SERVICES else next(iter(IP_CHECK_SERVICES))
+    conn.execute(
+        "UPDATE settings SET value = ? WHERE key = 'host_ip_check_url'", (encrypt_text(target),)
+    )
+    if custom_url:
+        custom_row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'host_ip_check_url_custom'"
+        ).fetchone()
+        existing = (decrypt_text(custom_row["value"]) or "").strip() if custom_row else ""
+        if not existing:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('host_ip_check_url_custom', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (encrypt_text(custom_url),),
+            )
 
 
 def _migrate_legacy(conn: sqlite3.Connection) -> None:

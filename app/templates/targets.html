@@ -1,134 +1,271 @@
 {% extends "base.html" %}
-{% block title %}监测目标 - 动态IP监测{% endblock %}
+{% block title %}监测 - 动态IP监测{% endblock %}
+{% block page_title %}监测{% endblock %}
 {% block content %}
-<div class="card">
-  <h2>监测目标</h2>
-  <p class="muted">每个目标独立记录 IP 变更；所有目标的当前地址会合并写入同一份 fail2ban 白名单。</p>
-  <table>
-    <thead><tr><th>名称</th><th>来源</th><th>域名 / 记录</th><th>当前 IP</th><th>最近检查</th><th>状态</th><th>操作</th></tr></thead>
-    <tbody>
-      {% for t in targets %}
-      <tr>
-        <td>{{ t.label }}</td>
-        <td>{{ '托管平台' if t.source == 'provider' else 'DNS 查询' }}</td>
-        <td>
-          {{ t.host }}<br>
-          <span class="muted">{{ t.record_type }}{% if t.source == 'dns' and t.dns_server %} · DNS {{ t.dns_server }}{% endif %}{% if t.source == 'provider' %} · {{ t.account_label or '账号已删除' }}{% endif %}</span>
-        </td>
-        <td><pre>{{ ', '.join(t.ips) or '尚未同步' }}</pre>{% if t.last_error %}<span style="color:#dc2626;font-size:12px;">{{ t.last_error }}</span>{% endif %}</td>
-        <td>{{ t.last_check or '尚未检查' }}</td>
-        <td><span class="tag {% if not t.enabled %}off{% endif %}">{{ '启用' if t.enabled else '已停用' }}</span></td>
-        <td>
-          <div class="actions">
-            <a class="btn small secondary" href="{{ url_for('targets') }}?edit={{ t.id }}">编辑</a>
-            <form method="post" action="{{ url_for('target_toggle', target_id=t.id) }}">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="small secondary">{{ '停用' if t.enabled else '启用' }}</button>
-            </form>
-            <form method="post" action="{{ url_for('target_delete', target_id=t.id) }}" onsubmit="return confirm('确认删除该监测目标？');">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="small danger">删除</button>
-            </form>
+<div class="page-head">
+  <div class="page-head-main">
+    <div class="subtabs">
+      <a class="active" href="{{ close_url }}">监测目标 <span class="count">{{ total_targets }}</span></a>
+      <a href="{{ url_for('accounts') }}">托管平台账号 <span class="count">{{ account_count }}</span></a>
+    </div>
+    <p>每个目标独立记录 IP 变更；所有启用目标的当前地址会合并写入同一份 fail2ban 白名单。</p>
+  </div>
+  <div class="page-actions">
+    <details class="dropdown">
+      <summary class="btn secondary">监测间隔：{{ interval_minutes }} 分钟</summary>
+      <div class="menu">
+        <div class="menu-label">运行参数</div>
+        <form method="post" action="{{ url_for('update_interval') }}" style="padding:2px 10px 6px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="_next" value="{{ close_url }}">
+          <label for="interval_minutes" style="font-size:12px;">监测间隔（分钟）</label>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="number" id="interval_minutes" name="interval_minutes" min="1" max="1440" value="{{ interval_minutes }}" style="width:88px;">
+            <button type="submit" class="btn small">保存</button>
           </div>
-        </td>
-      </tr>
-      {% else %}
-      <tr><td colspan="7" class="muted">还没有监测目标，先在下面添加一个。</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
-</div>
-
-<div class="card" id="editor">
-  <h2>{{ '编辑监测目标' if editing else '添加监测目标' }}</h2>
-  <form method="post" action="{{ url_for('target_save') }}" id="target-form" data-unsaved>
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <input type="hidden" name="_next" value="">
-    <input type="hidden" name="id" value="{{ editing.id if editing else '' }}">
-    <div class="row">
-      <div class="field"><label for="label">名称</label><input type="text" id="label" name="label" value="{{ editing.label if editing else '' }}" placeholder="例如 家里宽带"></div>
-      <div class="field">
-        <label for="source">获取方式</label>
-        <select id="source" name="source">
-          <option value="dns" {% if not editing or editing.source == 'dns' %}selected{% endif %}>DNS 查询</option>
-          <option value="provider" {% if editing and editing.source == 'provider' %}selected{% endif %}>托管平台 API</option>
-        </select>
+        </form>
+        <p class="menu-hint">守护模式生效；crontab 部署以 crontab 频率为准。</p>
       </div>
-      <div class="field">
-        <label for="record_type">记录类型</label>
-        <select id="record_type" name="record_type">
-          <option value="A" {% if not editing or editing.record_type == 'A' %}selected{% endif %}>A（IPv4）</option>
-          <option value="AAAA" {% if editing and editing.record_type == 'AAAA' %}selected{% endif %}>AAAA（IPv6）</option>
-          <option value="BOTH" {% if editing and editing.record_type == 'BOTH' %}selected{% endif %}>A + AAAA</option>
-        </select>
-      </div>
-    </div>
-    <div class="field"><label for="host">监测域名</label><input type="text" id="host" name="host" value="{{ editing.host if editing else '' }}" placeholder="home.example.com"></div>
-
-    <div id="dns-box">
-      <div class="field">
-        <label for="dns_server">指定 DNS 服务器（可选）</label>
-        <input type="text" id="dns_server" name="dns_server" value="{{ editing.dns_server if editing else '' }}" placeholder="例如 192.0.2.53 这样的 DNS 服务器 IP">
-        <div class="hint">留空用系统 DNS；指定后直接向该服务器查询，可减少缓存影响。</div>
-      </div>
-    </div>
-
-    <div id="provider-box">
-      <div class="row">
-        <div class="field">
-          <label for="account_id">托管平台账号</label>
-          <select id="account_id" name="account_id">
-            <option value="">请选择</option>
-            {% for a in accounts %}
-            <option value="{{ a.id }}" {% if editing and editing.account_id == a.id %}selected{% endif %}>{{ a.label }}（{{ a.provider }}）</option>
-            {% endfor %}
-          </select>
-          <div class="hint">先在「托管平台」标签添加账号。</div>
-        </div>
-        <div class="field"><label for="zone">区域</label><input type="text" id="zone" name="zone" value="{{ editing.zone if editing else '' }}" placeholder="主域名 / Zone ID / 资源组"><div class="hint" id="zone-hint"></div></div>
-        <div class="field"><label for="zone_name">区域名（部分平台需要）</label><input type="text" id="zone_name" name="zone_name" value="{{ editing.zone_name if editing else '' }}" placeholder="Azure / Linode 填主域名"></div>
-      </div>
-    </div>
-  </form>
-</div>
-
-<div class="card">
-  <h2>手动触发</h2>
-  <form method="post" action="{{ url_for('check') }}">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <label class="checkbox"><input type="checkbox" name="force" value="1"> 强制刷新（即使 IP 未变化也重新应用白名单并发邮件）</label>
-    <button type="submit" class="secondary">立即执行一次监测</button>
-  </form>
-</div>
-
-<div class="save-bar">
-  <span class="save-state" id="save-state">所有修改已保存</span>
-  <div class="save-actions">
-    {% if editing %}<a class="btn secondary" href="{{ url_for('targets') }}">取消编辑</a>{% endif %}
-    <button type="submit" form="target-form">{{ '保存修改' if editing else '添加目标' }}</button>
+    </details>
+    <a class="btn" href="{{ url_for('targets', new=1, q=q or None, source=source_filter or None, status=status_filter or None) }}">添加监测目标</a>
   </div>
 </div>
 
+<div class="card filter-card">
+  <form method="get" action="{{ url_for('targets') }}" class="filter-card-row">
+    <div class="filters">
+      <div class="field grow">
+        <label for="q">搜索</label>
+        <input type="text" id="q" name="q" value="{{ q }}" placeholder="名称、域名或账号">
+      </div>
+      <div class="field">
+        <label for="f-source">来源</label>
+        <select id="f-source" name="source">
+          <option value="" {% if not source_filter %}selected{% endif %}>全部</option>
+          <option value="dns" {% if source_filter == 'dns' %}selected{% endif %}>DNS 查询</option>
+          <option value="provider" {% if source_filter == 'provider' %}selected{% endif %}>托管平台 API</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="f-status">状态</label>
+        <select id="f-status" name="status">
+          <option value="" {% if not status_filter %}selected{% endif %}>全部</option>
+          <option value="enabled" {% if status_filter == 'enabled' %}selected{% endif %}>启用</option>
+          <option value="disabled" {% if status_filter == 'disabled' %}selected{% endif %}>已停用</option>
+        </select>
+      </div>
+      <button type="submit" class="secondary">筛选</button>
+      {% if has_filters %}<a class="btn ghost" href="{{ url_for('targets') }}">重置</a>{% endif %}
+    </div>
+    <div class="filter-actions">
+      <span class="muted small-text">共 {{ total_targets }} 个目标{% if has_filters %}，匹配 {{ filtered_count }} 个{% endif %}</span>
+    </div>
+  </form>
+</div>
+
+{% if targets %}
+<div class="card" style="padding:0;overflow:hidden;">
+  <div class="table-wrap" style="border:0;border-radius:0;">
+    <table>
+      <thead>
+        <tr><th>目标</th><th>当前 IP</th><th>最近检查</th><th>状态</th><th style="width:190px;">操作</th></tr>
+      </thead>
+      <tbody>
+        {% for t in targets %}
+        <tr>
+          <td>
+            <a class="cell-title" href="{{ url_for('targets', edit=t.id, q=q or None, source=source_filter or None, status=status_filter or None) }}">{{ t.label }}</a>
+            <div class="cell-sub">{{ t.host }} · {{ t.record_type }} · {{ '托管平台' if t.source == 'provider' else 'DNS 查询' }}{% if t.source == 'dns' and t.dns_server %} · DNS {{ t.dns_server }}{% endif %}{% if t.source == 'provider' %} · {{ t.account_label or '账号已删除' }}{% endif %}</div>
+          </td>
+          <td>
+            {% if t.ips %}
+            <div class="chips">{% for ip in t.ips %}<span class="chip">{{ ip }}</span>{% endfor %}</div>
+            {% else %}
+            <span class="muted">尚未同步</span>
+            {% endif %}
+            {% if t.last_error %}<div class="cell-error">{{ t.last_error }}</div>{% endif %}
+          </td>
+          <td class="nowrap">{{ t.last_check or '尚未检查' }}</td>
+          <td><span class="tag {{ 'ok' if t.enabled else 'off' }}">{{ '启用' if t.enabled else '已停用' }}</span></td>
+          <td>
+            <div class="actions">
+              <a class="btn small secondary" href="{{ url_for('targets', edit=t.id, q=q or None, source=source_filter or None, status=status_filter or None) }}">编辑</a>
+              <form method="post" action="{{ url_for('target_toggle', target_id=t.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="_next" value="{{ close_url }}">
+                <button type="submit" class="small ghost">{{ '停用' if t.enabled else '启用' }}</button>
+              </form>
+              <form method="post" action="{{ url_for('target_delete', target_id=t.id) }}" onsubmit="return confirm('确认删除该监测目标？');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="_next" value="{{ close_url }}">
+                <button type="submit" class="small danger-ghost">删除</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% else %}
+<div class="card">
+  {% if has_filters %}
+  <div class="empty">
+    <div class="empty-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    </div>
+    <h3>没有匹配的监测目标</h3>
+    <p>当前筛选条件：{{ q or '无关键字' }}，共 {{ total_targets }} 个目标。可以调整条件或重置筛选。</p>
+    <div class="empty-actions">
+      <a class="btn secondary" href="{{ url_for('targets') }}">重置筛选</a>
+      <a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a>
+    </div>
+  </div>
+  {% else %}
+  <div class="empty">
+    <div class="empty-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6.5L13 18l2.5-6H21"/></svg>
+    </div>
+    <h3>还没有监测目标</h3>
+    <p>按下面三步开始，程序就会自动跟踪 IP 并维护 fail2ban 白名单。</p>
+    <div class="steps">
+      <div class="step">
+        <div class="step-n">1</div>
+        <b>添加监测目标</b>
+        <span>填写名称与域名，选择 DNS 查询或托管平台 API 获取当前 IP。</span>
+      </div>
+      <div class="step">
+        <div class="step-n">2</div>
+        <b>按需添加平台账号</b>
+        <span>使用 DNS 查询可跳过；多个域名建议接入托管平台账号统一管理。</span>
+      </div>
+      <div class="step">
+        <div class="step-n">3</div>
+        <b>监测并自动更新白名单</b>
+        <span>保存后点击右上角「立即监测」，确认白名单生效。</span>
+      </div>
+    </div>
+    <div class="empty-actions">
+      <a class="btn" href="{{ url_for('targets', new=1) }}">添加第一个目标</a>
+      <a class="btn secondary" href="{{ url_for('accounts', new=1) }}">添加平台账号</a>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if drawer_open %}
+<a class="drawer-backdrop" href="{{ close_url }}" aria-label="关闭表单"></a>
+<aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+  <div class="drawer-head">
+    <div>
+      <h2 id="drawer-title">{{ '编辑监测目标' if editing else '添加监测目标' }}</h2>
+      <p>{{ '修改后保存即可生效；IP 会在下一轮监测后更新。' if editing else '填写域名与获取方式，保存后开始监测。' }}</p>
+    </div>
+    <a class="drawer-close" href="{{ close_url }}" aria-label="关闭">×</a>
+  </div>
+  <div class="drawer-body">
+    {% if form_error %}<div class="alert err">{{ form_error }}</div>{% endif %}
+    <form method="post" action="{{ url_for('target_save') }}" id="target-form" data-unsaved>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="_next" value="{{ close_url }}">
+      <input type="hidden" name="id" value="{{ values.id }}">
+      <input type="hidden" name="_filter_q" value="{{ q }}">
+      <input type="hidden" name="_filter_source" value="{{ source_filter }}">
+      <input type="hidden" name="_filter_status" value="{{ status_filter }}">
+      <div class="row">
+        <div class="field">
+          <label for="label">名称</label>
+          <input type="text" id="label" name="label" value="{{ values.label }}" placeholder="例如 家里宽带">
+        </div>
+        <div class="field">
+          <label for="record_type">记录类型</label>
+          <select id="record_type" name="record_type">
+            <option value="A" {% if not values.record_type or values.record_type == 'A' %}selected{% endif %}>A（IPv4）</option>
+            <option value="AAAA" {% if values.record_type == 'AAAA' %}selected{% endif %}>AAAA（IPv6）</option>
+            <option value="BOTH" {% if values.record_type == 'BOTH' %}selected{% endif %}>A + AAAA</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field">
+          <label for="host">监测域名</label>
+          <input type="text" id="host" name="host" value="{{ values.host }}" placeholder="home.example.com" required>
+        </div>
+        <div class="field">
+          <label for="source">获取方式</label>
+          <select id="source" name="source">
+            <option value="dns" {% if values.source != 'provider' %}selected{% endif %}>DNS 查询</option>
+            <option value="provider" {% if values.source == 'provider' %}selected{% endif %}>托管平台 API</option>
+          </select>
+        </div>
+      </div>
+      <div id="dns-box" {% if values.source == 'provider' %}style="display:none"{% endif %}>
+        <div class="field">
+          <label for="dns_server">指定 DNS 服务器（可选）</label>
+          <input type="text" id="dns_server" name="dns_server" value="{{ values.dns_server }}" placeholder="例如 192.0.2.53">
+          <div class="hint">留空用系统 DNS；指定后直接向该服务器查询，可减少缓存影响。</div>
+        </div>
+      </div>
+      <div id="provider-box" {% if values.source != 'provider' %}style="display:none"{% endif %}>
+        <div class="row">
+          <div class="field">
+            <label for="account_id">托管平台账号</label>
+            <select id="account_id" name="account_id">
+              <option value="">请选择</option>
+              {% for a in accounts %}
+              <option value="{{ a.id }}" data-provider="{{ a.provider }}" {% if values.account_id|string == a.id|string %}selected{% endif %}>{{ a.label }}（{{ a.provider }}）</option>
+              {% endfor %}
+            </select>
+            <div class="hint">还没有账号？<a href="{{ url_for('accounts', new=1) }}">去添加平台账号</a>。</div>
+          </div>
+          <div class="field">
+            <label for="zone">区域</label>
+            <input type="text" id="zone" name="zone" value="{{ values.zone }}" placeholder="主域名 / Zone ID / 资源组">
+            <div class="hint" id="zone-hint"></div>
+          </div>
+        </div>
+        <div class="field">
+          <label for="zone_name">区域名（部分平台需要）</label>
+          <input type="text" id="zone_name" name="zone_name" value="{{ values.zone_name }}" placeholder="Azure / Linode 填主域名">
+        </div>
+      </div>
+    </form>
+  </div>
+  <div class="drawer-foot">
+    <div class="save-bar drawer-save-bar">
+      <span class="save-state" id="save-state">所有修改已保存</span>
+      <div class="save-actions">
+        <a class="btn secondary" href="{{ close_url }}">取消</a>
+        <button type="submit" form="target-form">{{ '保存修改' if editing else '添加目标' }}</button>
+      </div>
+    </div>
+  </div>
+</aside>
 <script>
 (function () {
   var source = document.getElementById('source');
+  if (!source) return;
   var account = document.getElementById('account_id');
   var zoneHint = document.getElementById('zone-hint');
   var hints = {{ zone_hints|tojson }};
   function toggle() {
-    document.getElementById('dns-box').style.display = source.value === 'dns' ? 'block' : 'none';
-    document.getElementById('provider-box').style.display = source.value === 'provider' ? 'block' : 'none';
-    updateHint();
+    var isProvider = source.value === 'provider';
+    document.getElementById('dns-box').style.display = isProvider ? 'none' : 'block';
+    document.getElementById('provider-box').style.display = isProvider ? 'block' : 'none';
   }
   function updateHint() {
-    var provider = (account.options[account.selectedIndex] || {}).text || '';
-    var key = '';
-    Object.keys(hints).forEach(function (k) { if (provider.indexOf('（' + hints[k] + '）') >= 0) key = k; });
-    zoneHint.textContent = key ? hints[key] : '';
+    if (!zoneHint) return;
+    var option = account.options[account.selectedIndex];
+    var provider = option ? option.getAttribute('data-provider') : '';
+    zoneHint.textContent = provider && hints[provider] ? '该平台的「区域」填：' + hints[provider] : '';
   }
   source.addEventListener('change', toggle);
   account.addEventListener('change', updateHint);
-  document.addEventListener('DOMContentLoaded', toggle);
+  toggle();
+  updateHint();
 })();
 </script>
+{% endif %}
 {% endblock %}
