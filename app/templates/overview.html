@@ -1,171 +1,310 @@
 {% extends "base.html" %}
 {% block title %}总览 - 动态IP监测{% endblock %}
 {% block page_title %}总览{% endblock %}
-{% block content %}
-<div class="card hero">
-  <div class="hero-inner">
-    <div>
-      <div class="eyebrow">运行状态</div>
-      {% if total_targets == 0 %}
-      <h2>开始配置你的第一个监测目标</h2>
-      <p>添加要盯住的域名或托管平台账号，程序会定时获取最新 IP 并写入 fail2ban 白名单；有变化时自动发邮件通知。</p>
-      {% elif error_targets > 0 %}
-      <h2>有 {{ error_targets }} 个目标最近解析失败</h2>
-      <p>其余 {{ enabled_targets }} 个启用目标仍在运行。解析失败期间会保留上一次的 IP，避免把自己锁在外面；请到监测页查看失败原因。</p>
-      {% else %}
-      <h2>监测运行正常</h2>
-      <p>已启用 {{ enabled_targets }} 个监测目标，当前白名单 {{ whitelist|length }} 条地址；程序每 {{ interval_minutes }} 分钟检查一次 IP 变化。</p>
-      {% endif %}
-    </div>
-    <div class="hero-actions">
-      <a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a>
-      <a class="btn secondary" href="{{ url_for('logs') }}">查看运行日志</a>
-    </div>
-  </div>
-</div>
 
-<div class="stat-grid">
-  <div class="stat-card">
-    <div class="k">监测目标</div>
-    <div class="v">{{ enabled_targets }} <span class="muted" style="font-size:14px;font-weight:500;">/ {{ total_targets }} 个启用</span></div>
-    <div class="sub">{{ accounts_count }} 个托管平台账号 · 每 {{ interval_minutes }} 分钟检查</div>
+{% block style %}
+/* ---------------- 总览：运行状态条 ---------------- */
+.ov-status{display:flex;align-items:center;gap:16px;position:relative;overflow:hidden;background:#fff;border:1px solid var(--border);border-radius:var(--radius);padding:20px 22px;margin-bottom:16px;box-shadow:var(--shadow)}
+.ov-status::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--primary)}
+.ov-status.ok::before{background:#10b981}
+.ov-status.err::before{background:var(--danger)}
+.ov-status.ok{background:linear-gradient(100deg,#f6fdfa 0%,#fff 42%)}
+.ov-status.err{background:linear-gradient(100deg,#fff7f7 0%,#fff 42%)}
+.ov-status.empty{background:linear-gradient(100deg,#f6faff 0%,#fff 42%)}
+.ov-status-icon{width:46px;height:46px;border-radius:12px;display:grid;place-items:center;flex:none}
+.ov-status.ok .ov-status-icon{background:#ecfdf5;color:#059669}
+.ov-status.err .ov-status-icon{background:#fef2f2;color:var(--danger)}
+.ov-status.empty .ov-status-icon{background:var(--primary-soft);color:var(--primary)}
+.ov-status-main{flex:1;min-width:0}
+.ov-eyebrow{font-size:11px;font-weight:700;letter-spacing:.06em;color:var(--muted);margin-bottom:2px}
+.ov-status h2{margin:0;font-size:19px;font-weight:700;letter-spacing:-.015em}
+.ov-status p{margin:5px 0 0;font-size:13px;color:var(--text-2);line-height:1.65;max-width:760px}
+.ov-status-actions{display:flex;gap:8px;flex:none}
+
+/* ---------------- 总览：指标卡 ---------------- */
+.ov-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:18px}
+.ov-kpi{background:#fff;border:1px solid var(--border);border-radius:var(--radius);padding:15px 16px 14px;box-shadow:var(--shadow);min-width:0}
+.ov-kpi-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.ov-kpi-label{font-size:12px;font-weight:600;color:var(--muted)}
+.ov-kpi-icon{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;flex:none}
+.ov-kpi-icon svg{width:16px;height:16px}
+.ov-kpi.blue .ov-kpi-icon{background:#eff6ff;color:#2563eb}
+.ov-kpi.green .ov-kpi-icon{background:#ecfdf5;color:#059669}
+.ov-kpi.violet .ov-kpi-icon{background:#f5f3ff;color:#7c3aed}
+.ov-kpi.amber .ov-kpi-icon{background:#fffbeb;color:#b45309}
+.ov-kpi.red .ov-kpi-icon{background:#fef2f2;color:#dc2626}
+.ov-kpi-value{font-size:27px;font-weight:700;line-height:1.15;letter-spacing:-.02em;color:var(--text);font-variant-numeric:tabular-nums;display:flex;align-items:baseline;gap:5px;flex-wrap:wrap}
+.ov-kpi-value .unit{font-size:12px;font-weight:500;color:var(--muted);letter-spacing:0}
+.ov-kpi-value.is-time{font-size:20px}
+.ov-kpi-value.is-empty{font-size:18px;color:var(--muted)}
+.ov-kpi-value.ok{color:#059669}
+.ov-kpi-value.warn{color:var(--warning)}
+.ov-kpi-value.err{color:var(--danger)}
+.ov-kpi-sub{margin-top:5px;font-size:11.5px;color:var(--muted);line-height:1.5}
+
+/* ---------------- 总览：通用卡片 ---------------- */
+.ov-card{background:#fff;border:1px solid var(--border);border-radius:var(--radius);padding:18px 22px;box-shadow:var(--shadow);margin-bottom:18px;min-width:0}
+.ov-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.ov-card-head h2{margin:0;font-size:15px;font-weight:700;letter-spacing:-.01em;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ov-badge{font-size:11px;font-weight:600;color:var(--muted);background:#f1f5f9;padding:1px 8px;border-radius:999px;line-height:1.7}
+.ov-link{font-size:12.5px;font-weight:600;color:var(--primary);white-space:nowrap}
+.ov-hint{margin:10px 0 0;font-size:12px;color:var(--muted);line-height:1.6}
+
+/* ---------------- 总览：监测目标 ---------------- */
+.ov-targets-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ov-targets-grid.is-single{grid-template-columns:1fr}
+.ov-target{background:var(--surface-soft);border:1px solid var(--border);border-radius:11px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.ov-target.has-error{border-color:#fecaca;background:#fffafa}
+.ov-target.is-off{background:#f8fafc}
+.ov-target-head{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap}
+.ov-target-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.ov-dot{width:8px;height:8px;border-radius:50%;background:#94a3b8;box-shadow:0 0 0 3px rgba(148,163,184,.16);flex:none}
+.ov-dot.ok{background:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,.16)}
+.ov-dot.err{background:var(--danger);box-shadow:0 0 0 3px rgba(220,38,38,.14)}
+.ov-title{font-size:14px;font-weight:700;color:var(--text);overflow-wrap:anywhere}
+.ov-target.is-off .ov-title{color:var(--muted);font-weight:600}
+.ov-target-time{font-size:11.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.ov-target-meta{font-size:12px;color:var(--muted);line-height:1.55;overflow-wrap:anywhere}
+.ov-target-err{font-size:12px;color:var(--danger);line-height:1.55;overflow-wrap:anywhere}
+.ov-target-ips{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.ov-target-ips .chip{max-width:100%;background:#fff;overflow-wrap:anywhere;white-space:normal}
+.ov-none{font-size:12px;color:var(--muted)}
+
+/* ---------------- 总览：白名单 ---------------- */
+.ov-chips{display:flex;flex-wrap:wrap;gap:7px}
+.ov-chips .chip{font-size:12px;padding:4px 9px;max-width:100%;overflow-wrap:anywhere;white-space:normal}
+.ov-inline-empty{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--surface-soft);border:1px dashed var(--border-strong);border-radius:10px;padding:12px 14px}
+.ov-inline-empty p{margin:0;font-size:12.5px;color:var(--muted);line-height:1.6;flex:1;min-width:200px}
+
+/* ---------------- 总览：最近日志 ---------------- */
+.ov-log-list{list-style:none;margin:0;padding:0}
+.ov-log-item{display:grid;grid-template-columns:70px minmax(0,1fr) auto;gap:12px;align-items:baseline;padding:8px 10px;margin:0 -10px;border-radius:8px}
+.ov-log-item+.ov-log-item{margin-top:1px}
+.ov-log-item:hover{background:var(--surface-soft)}
+.ov-log-item.lvl-error{background:#fff8f8}
+.ov-log-item.lvl-error:hover{background:#fff1f1}
+.ov-level{display:inline-flex;align-items:center;gap:5px;justify-self:start;font-size:10.5px;font-weight:700;letter-spacing:.03em;line-height:1.6;padding:1px 7px;border-radius:5px;background:#f1f5f9;color:var(--muted);white-space:nowrap}
+.ov-level::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
+.lvl-warning .ov-level{background:var(--warning-soft);color:var(--warning)}
+.lvl-error .ov-level{background:var(--danger-soft);color:var(--danger)}
+.ov-log-msg{font-size:13px;color:var(--text-2);line-height:1.55;overflow-wrap:anywhere;min-width:0}
+.ov-log-ts{font-size:11.5px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums;justify-self:end}
+
+/* ---------------- 总览：响应式 ---------------- */
+@media (max-width:980px){
+  .ov-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .ov-targets-grid{grid-template-columns:1fr}
+}
+@media (max-width:760px){
+  .ov-status{flex-wrap:wrap;align-items:flex-start;padding:16px 18px;gap:12px}
+  .ov-status-actions{width:100%}
+  .ov-status-actions .btn{flex:1}
+}
+@media (max-width:640px){
+  .ov-card{padding:16px}
+  .ov-card-head{margin-bottom:10px}
+  .ov-status h2{font-size:17px}
+  .ov-status-icon{width:40px;height:40px;border-radius:11px}
+  .ov-kpi{padding:13px 14px}
+  .ov-kpi-value{font-size:23px}
+  .ov-kpi-value.is-time{font-size:18px}
+  .ov-log-item{grid-template-columns:auto minmax(0,1fr);row-gap:5px;padding:8px;margin:0 -8px}
+  .ov-level{grid-column:1;grid-row:1}
+  .ov-log-ts{grid-column:2;grid-row:1;justify-self:end}
+  .ov-log-msg{grid-column:1 / -1;grid-row:2}
+}
+@media (max-width:400px){
+  .ov-kpis{grid-template-columns:1fr;gap:10px}
+  .ov-kpi{display:flex;flex-direction:column}
+}
+{% endblock %}
+
+{% block content %}
+{% if total_targets == 0 %}
+  {% set status_cls = 'empty' %}
+{% elif error_targets > 0 %}
+  {% set status_cls = 'err' %}
+{% else %}
+  {% set status_cls = 'ok' %}
+{% endif %}
+
+<section class="ov-status {{ status_cls }}" aria-label="运行状态">
+  <div class="ov-status-icon">
+    {% if status_cls == 'ok' %}
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.4 12.4 2.5 2.5 4.7-5.3"/></svg>
+    {% elif status_cls == 'err' %}
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+    {% else %}
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8"/><path d="M8 12h8"/></svg>
+    {% endif %}
   </div>
-  <div class="stat-card">
-    <div class="k">当前白名单</div>
-    <div class="v">{{ whitelist|length }} <span class="muted" style="font-size:14px;font-weight:500;">条地址</span></div>
-    <div class="sub">
+  <div class="ov-status-main">
+    <div class="ov-eyebrow">运行状态</div>
+    {% if status_cls == 'empty' %}
+    <h2>开始配置你的第一个监测目标</h2>
+    <p>添加要盯住的域名或托管平台账号，程序会定时获取最新 IP 并写入 fail2ban 白名单；有变化时自动发邮件通知。</p>
+    {% elif status_cls == 'err' %}
+    <h2>有 {{ error_targets }} 个目标最近解析失败</h2>
+    <p>{% if enabled_targets > error_targets %}其余 {{ enabled_targets - error_targets }} 个启用目标仍在运行。{% endif %}解析失败期间会保留上一次的 IP，避免把自己锁在外面；请到监测页查看失败原因。</p>
+    {% else %}
+    <h2>监测运行正常</h2>
+    <p>已启用 {{ enabled_targets }} 个监测目标，当前白名单 {{ whitelist|length }} 条地址；程序每 {{ interval_minutes }} 分钟检查一次 IP 变化。</p>
+    {% endif %}
+  </div>
+  <div class="ov-status-actions">
+    {% if status_cls == 'err' %}
+    <a class="btn" href="{{ url_for('targets') }}">查看异常目标</a>
+    <a class="btn secondary" href="{{ url_for('targets', new=1) }}">添加监测目标</a>
+    {% else %}
+    <a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a>
+    {% endif %}
+  </div>
+</section>
+
+{% set wl_cls = 'amber' if (simulate or whitelist_simulated) else 'green' %}
+{% set err_total = stats.by_level.ERROR + stats.by_level.WARNING %}
+{% set err_cls = 'red' if stats.by_level.ERROR > 0 else ('amber' if stats.by_level.WARNING > 0 else 'green') %}
+<div class="ov-kpis">
+  <div class="ov-kpi blue">
+    <div class="ov-kpi-head">
+      <span class="ov-kpi-label">监测目标</span>
+      <span class="ov-kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1"/></svg></span>
+    </div>
+    <div class="ov-kpi-value">
+      {% if total_targets %}{{ enabled_targets }}<span class="unit">/ {{ total_targets }} 启用</span>{% else %}0<span class="unit">个目标</span>{% endif %}
+    </div>
+    <div class="ov-kpi-sub">{{ accounts_count }} 个托管平台账号 · 每 {{ interval_minutes }} 分钟检查</div>
+  </div>
+
+  <div class="ov-kpi {{ wl_cls }}">
+    <div class="ov-kpi-head">
+      <span class="ov-kpi-label">当前白名单</span>
+      <span class="ov-kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 2.9 8.2 7 9 4.1-.8 7-4.6 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span>
+    </div>
+    <div class="ov-kpi-value">{{ whitelist|length }}<span class="unit">条地址</span></div>
+    <div class="ov-kpi-sub">
       {% if not whitelist %}尚未生成，等待首次监测
       {% elif whitelist_simulated %}来自模拟模式记录，未写入 fail2ban
       {% elif simulate %}模拟模式已开启，不会写入真实配置
       {% else %}已应用到 fail2ban jail{% endif %}
     </div>
   </div>
-  <div class="stat-card">
-    <div class="k">最近运行</div>
-    <div class="v ts">{{ last_run or '尚未运行' }}</div>
-    <div class="sub">最近目标检查：{{ last_check or '—' }}</div>
+
+  <div class="ov-kpi violet">
+    <div class="ov-kpi-head">
+      <span class="ov-kpi-label">最近运行</span>
+      <span class="ov-kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
+    </div>
+    {% if last_run %}
+    <div class="ov-kpi-value is-time">{{ last_run[11:19] }}<span class="unit">{{ last_run[:10] }}</span></div>
+    <div class="ov-kpi-sub">最近一次运行 · 按 {{ interval_minutes }} 分钟周期自动检查</div>
+    {% else %}
+    <div class="ov-kpi-value is-empty">尚未运行</div>
+    <div class="ov-kpi-sub">等待守护进程执行首次检查</div>
+    {% endif %}
   </div>
-  <div class="stat-card {{ 'accent-err' if error_targets > 0 or stats.by_level.ERROR > 0 else '' }}">
-    <div class="k">近 7 天异常</div>
-    <div class="v {{ 'err' if stats.by_level.ERROR > 0 else ('warn' if stats.by_level.WARNING > 0 else 'ok') }}">{{ stats.by_level.ERROR + stats.by_level.WARNING }} <span class="muted" style="font-size:14px;font-weight:500;">条</span></div>
-    <div class="sub">ERROR {{ stats.by_level.ERROR }} · WARNING {{ stats.by_level.WARNING }} · 日志共 {{ stats.scope_total }} 条</div>
+
+  <div class="ov-kpi {{ err_cls }}">
+    <div class="ov-kpi-head">
+      <span class="ov-kpi-label">近 7 天异常</span>
+      <span class="ov-kpi-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6.5L13 18l2.5-6H21"/></svg></span>
+    </div>
+    <div class="ov-kpi-value {{ 'err' if stats.by_level.ERROR > 0 else ('warn' if stats.by_level.WARNING > 0 else 'ok') }}">{{ err_total }}<span class="unit">条</span></div>
+    <div class="ov-kpi-sub">ERROR {{ stats.by_level.ERROR }} · WARNING {{ stats.by_level.WARNING }} · 日志共 {{ stats.scope_total }} 条</div>
   </div>
 </div>
 
-<div class="grid-2">
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
-      <h2 style="margin:0;">监测目标</h2>
-      <a class="small-text" href="{{ url_for('targets') }}">管理全部 →</a>
-    </div>
-    {% if targets %}
-    <ul class="list">
-      {% for t in targets %}
-      <li class="list-item">
-        <div class="list-main">
-          <div class="list-title">
-            {{ t.label }}
-            <span class="tag {{ 'ok' if t.enabled else 'off' }}">{{ '启用' if t.enabled else '已停用' }}</span>
-            {% if t.last_error %}<span class="tag err">解析失败</span>{% endif %}
-          </div>
-          <div class="list-sub">{{ t.host }} · {{ '托管平台' if t.source == 'provider' else 'DNS 查询' }} · {{ t.record_type }}{% if t.source == 'dns' and t.dns_server %} · DNS {{ t.dns_server }}{% endif %}{% if t.source == 'provider' and t.account_label %} · {{ t.account_label }}{% endif %}</div>
-          {% if t.last_error %}<div class="cell-error">{{ t.last_error }}</div>{% endif %}
-          {% if t.ips %}
-          <div class="chips" style="margin-top:6px;">{% for ip in t.ips %}<span class="chip">{{ ip }}</span>{% endfor %}</div>
-          {% else %}
-          <div class="list-sub">尚未同步到 IP</div>
-          {% endif %}
+<section class="ov-card">
+  <div class="ov-card-head">
+    <h2>监测目标<span class="ov-badge">{{ enabled_targets }} / {{ total_targets }} 启用</span></h2>
+    <a class="ov-link" href="{{ url_for('targets') }}">管理全部 →</a>
+  </div>
+  {% if targets %}
+  <div class="ov-targets-grid{% if targets|length == 1 %} is-single{% endif %}">
+    {% for t in targets %}
+    {% set has_err = t.enabled and t.last_error %}
+    <article class="ov-target{% if has_err %} has-error{% elif not t.enabled %} is-off{% endif %}">
+      <div class="ov-target-head">
+        <div class="ov-target-title">
+          <span class="ov-dot {{ 'err' if has_err else ('ok' if t.enabled else 'off') }}"></span>
+          <span class="ov-title">{{ t.label or t.host }}</span>
+          {% if not t.enabled %}<span class="tag off">已停用</span>{% endif %}
+          {% if has_err %}<span class="tag err">解析失败</span>{% endif %}
         </div>
-        <div class="list-side">{{ t.last_check or '尚未检查' }}</div>
-      </li>
-      {% endfor %}
-    </ul>
-    {% if total_targets > targets|length %}
-    <p class="muted small-text" style="margin:12px 0 0;">仅显示前 {{ targets|length }} 个目标，共 {{ total_targets }} 个。</p>
-    {% endif %}
-    {% else %}
-    <div class="empty">
-      <div class="empty-icon">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6.5L13 18l2.5-6H21"/></svg>
+        <span class="ov-target-time">{{ t.last_check or '尚未检查' }}</span>
       </div>
-      <h3>还没有监测目标</h3>
-      <p>先添加一个域名或托管平台账号，程序才会开始检查 IP 变化。</p>
-      <div class="empty-actions"><a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a></div>
-    </div>
-    {% endif %}
+      <div class="ov-target-meta">{% if t.label and t.label != t.host %}{{ t.host }} · {% endif %}{{ '托管平台 API' if t.source == 'provider' else 'DNS 查询' }} · {{ t.record_type }} 记录{% if t.source == 'dns' and t.dns_server %} · DNS {{ t.dns_server }}{% endif %}{% if t.source == 'provider' %} · {{ t.account_label or '账号已删除' }}{% endif %}</div>
+      {% if has_err %}<div class="ov-target-err">{{ t.last_error }}</div>{% endif %}
+      <div class="ov-target-ips">
+        {% if t.ips %}
+          {% for ip in t.ips %}<span class="chip">{{ ip }}</span>{% endfor %}
+        {% else %}
+          <span class="ov-none">尚未同步到 IP</span>
+        {% endif %}
+      </div>
+    </article>
+    {% endfor %}
   </div>
-
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
-      <h2 style="margin:0;">最近日志</h2>
-      <a class="small-text" href="{{ url_for('logs') }}">全部日志 →</a>
+  {% if total_targets > targets|length %}
+  <p class="ov-hint">仅显示前 {{ targets|length }} 个目标，共 {{ total_targets }} 个 · <a href="{{ url_for('targets') }}">查看全部</a></p>
+  {% endif %}
+  {% else %}
+  <div class="empty" style="margin:0;">
+    <div class="empty-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6.5L13 18l2.5-6H21"/></svg>
     </div>
-    {% if recent_logs %}
-    <ul class="list">
-      {% for item in recent_logs %}
-      <li class="list-item">
-        <div class="list-main">
-          <div class="log-line">
-            <span class="tag {{ 'err' if item.level == 'ERROR' else ('warn' if item.level == 'WARNING' else 'muted') }}">{{ item.level }}</span>
-            <span class="log-msg">{{ item.message }}</span>
-          </div>
-          <div class="list-sub">{{ item.ts }}</div>
-        </div>
-      </li>
-      {% endfor %}
-    </ul>
-    {% else %}
-    <div class="empty">
-      <h3>暂无运行日志</h3>
-      <p>点击右上角「立即监测」或等待守护进程执行一次检查。</p>
-    </div>
-    {% endif %}
+    <h3>还没有监测目标</h3>
+    <p>先添加一个域名或托管平台账号，程序才会开始检查 IP 变化。</p>
+    <div class="empty-actions"><a class="btn" href="{{ url_for('targets', new=1) }}">添加监测目标</a></div>
   </div>
-</div>
+  {% endif %}
+</section>
 
-<div class="grid-2">
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
-      <h2 style="margin:0;">当前生效白名单</h2>
-      {% if whitelist_simulated %}<span class="tag warn">模拟模式记录</span>{% elif simulate %}<span class="tag warn">模拟模式</span>{% else %}<span class="tag ok">已应用</span>{% endif %}
-    </div>
+<section class="ov-card">
+  <div class="ov-card-head">
+    <h2>当前生效白名单{% if whitelist %}<span class="ov-badge">{{ whitelist|length }} 条</span>{% endif %}</h2>
     {% if whitelist %}
-    <div class="chips">
-      {% for ip in whitelist %}<span class="chip">{{ ip }}</span>{% endfor %}
-    </div>
-    <p class="filter-summary">共 {{ whitelist|length }} 条地址（含回环地址），由固定白名单与所有监测目标的当前 IP 合并生成。</p>
-    {% if whitelist_simulated %}
-    <div class="alert err" style="margin:12px 0 0;">这份记录来自模拟模式，实际 fail2ban 配置尚未写入；关闭模拟模式并重新监测后会生成真实配置。</div>
-    {% endif %}
-    {% else %}
-    <div class="empty">
-      <h3>尚未生成白名单</h3>
-      <p>添加监测目标后点击「立即监测」，或在系统设置中保存一次配置即可生成。</p>
-      <div class="empty-actions"><a class="btn secondary" href="{{ url_for('settings') }}">前往系统设置</a></div>
-    </div>
+      {% if whitelist_simulated %}<span class="tag warn">模拟模式记录</span>
+      {% elif simulate %}<span class="tag warn">模拟模式</span>
+      {% else %}<span class="tag ok">已应用</span>{% endif %}
     {% endif %}
   </div>
+  {% if whitelist %}
+  <div class="ov-chips">
+    {% for ip in whitelist %}<span class="chip">{{ ip }}</span>{% endfor %}
+  </div>
+  <p class="ov-hint">共 {{ whitelist|length }} 条地址（含回环地址），由固定白名单与所有监测目标的当前 IP 合并生成。</p>
+  {% if whitelist_simulated %}
+  <div class="alert err" style="margin:10px 0 0;">这份记录来自模拟模式，实际 fail2ban 配置尚未写入；关闭模拟模式并重新监测后会生成真实配置。</div>
+  {% endif %}
+  {% else %}
+  <div class="ov-inline-empty">
+    <p>尚未生成白名单。添加监测目标后点击「立即监测」，或在系统设置中保存一次配置即可生成。</p>
+    <a class="btn small secondary" href="{{ url_for('settings') }}">前往系统设置</a>
+  </div>
+  {% endif %}
+</section>
 
-  <div class="card">
-    <h2>快捷入口</h2>
-    <div class="quick-grid" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));">
-      <a class="quick-card" href="{{ url_for('targets', new=1) }}">
-        <b>添加监测目标</b>
-        <span>DNS 查询或托管平台 API</span>
-      </a>
-      <a class="quick-card" href="{{ url_for('accounts') }}">
-        <b>平台账号</b>
-        <span>{{ accounts_count }} 个账号，凭据加密存储</span>
-      </a>
-      <a class="quick-card" href="{{ url_for('settings') }}">
-        <b>系统设置</b>
-        <span>白名单策略 · 邮件通知 · 标识来源：{{ identity_source }}</span>
-      </a>
-      <a class="quick-card" href="{{ url_for('logs') }}">
-        <b>运行日志</b>
-        <span>趋势、事件分析与明细</span>
-      </a>
-    </div>
+<section class="ov-card">
+  <div class="ov-card-head">
+    <h2>最近运行日志{% if recent_logs %}<span class="ov-badge">最新 {{ recent_logs|length }} 条</span>{% endif %}</h2>
+    <a class="ov-link" href="{{ url_for('logs') }}">全部日志 →</a>
   </div>
-</div>
+  {% if recent_logs %}
+  <ul class="ov-log-list">
+    {% for item in recent_logs %}
+    <li class="ov-log-item lvl-{{ item.level|lower }}">
+      <span class="ov-level">{{ item.level }}</span>
+      <span class="ov-log-msg">{{ item.message }}</span>
+      <time class="ov-log-ts">{{ item.ts }}</time>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <div class="ov-inline-empty">
+    <p>暂无运行日志。点击右上角「立即监测」或等待守护进程执行一次检查。</p>
+    <a class="btn small secondary" href="{{ url_for('logs') }}">打开运行日志</a>
+  </div>
+  {% endif %}
+</section>
 {% endblock %}
