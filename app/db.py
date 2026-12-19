@@ -77,6 +77,9 @@ LOG_KEEP = 10000
 # 登录安全事件表保留的记录条数
 LOGIN_EVENT_KEEP = 50000
 
+# 升级后按 IP 生效区间重算历史登录事件的一次性状态标记
+RECLASS_STATE_KEY = "security_ip_history_reclass"
+
 MASK = "••••••"
 
 
@@ -250,6 +253,7 @@ def init_db() -> None:
         _migrate_host_ip_check_url(conn)
         _migrate_login_events_index(conn)
         _migrate_ip_history(conn)
+        _normalize_ip_history_times(conn)
         _cleanup_legacy_state(conn)
         _trim_logs(conn)
 
@@ -286,6 +290,20 @@ IP_HISTORY_SCOPES = ("target", "server")
 _RE_IP_CHANGE = re.compile(
     r"^(?:\[(?P<label>[^\]]*)\]\s*)?IP 变化\s*[：:]\s*(?P<old>.*?)\s*→\s*(?P<new>[^；;]*)(?:[；;].*)?$"
 )
+
+
+def _history_ts(value: Any) -> str:
+    """把时间统一成 YYYY-MM-DD HH:MM:SS；旧日志的 ISO `T` 分隔/毫秒会破坏字符串比较。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})", text)
+    if match:
+        return f"{match.group(1)} {match.group(2)}"
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})$", text)
+    if match:
+        return f"{match.group(1)} 00:00:00"
+    return text.replace("T", " ")
 
 
 def _history_ip(value: Any) -> str:
@@ -327,7 +345,7 @@ def _migrate_ip_history(conn: sqlite3.Connection) -> None:
         return
     created = _now()
     row = conn.execute("SELECT MIN(ts) AS ts FROM logs").fetchone()
-    earliest_log = (row["ts"] if row and row["ts"] else "") or created
+    earliest_log = _history_ts(row["ts"] if row and row["ts"] else "") or created
     target_rows = conn.execute(
         "SELECT t.id, t.label, s.ips, s.last_change FROM targets t "
         "LEFT JOIN target_state s ON s.target_id = t.id ORDER BY t.id"
@@ -360,7 +378,9 @@ def _migrate_ip_history(conn: sqlite3.Connection) -> None:
         match = _RE_IP_CHANGE.match(entry["message"] or "")
         if not match:
             continue
-        ts = entry["ts"]
+        ts = _history_ts(entry["ts"])
+        if not ts:
+            continue
         label = (match.group("label") or "").strip()
         old_ips = _split_history_ips(match.group("old"))
         new_ips = _split_history_ips(match.group("new"))
@@ -393,7 +413,7 @@ def _migrate_ip_history(conn: sqlite3.Connection) -> None:
         current = [ip for ip in current if ip]
         if not current:
             continue
-        last_change = target.get("last_change") or ""
+        last_change = _history_ts(target.get("last_change") or "")
         slots = active.setdefault(label, {})
         for ip, row_id in list(slots.items()):
             if ip not in current:
@@ -404,6 +424,26 @@ def _migrate_ip_history(conn: sqlite3.Connection) -> None:
                 slots[ip] = open_interval(
                     label, target_id, ip, last_change or earliest_log, "按目标当前状态回填"
                 )
+
+
+def _normalize_ip_history_times(conn: sqlite3.Connection) -> None:
+    """统一已有间隔记录的时间格式；格式被修正过时触发下一次全量重算。"""
+    changed = False
+    rows = conn.execute(
+        "SELECT id, effective_from, effective_to FROM ip_history"
+    ).fetchall()
+    for row in rows:
+        start = _history_ts(row["effective_from"])
+        end = _history_ts(row["effective_to"]) if row["effective_to"] else None
+        if start != row["effective_from"] or end != row["effective_to"]:
+            conn.execute(
+                "UPDATE ip_history SET effective_from = ?, effective_to = ? WHERE id = ?",
+                (start, end, row["id"]),
+            )
+            changed = True
+    if changed:
+        # 区间边界修正后，旧事件的分类可能随之变化，清掉标记让下一次采集重新研判
+        conn.execute("DELETE FROM state WHERE key = ?", (RECLASS_STATE_KEY,))
 
 
 def _migrate_jail_path(conn: sqlite3.Connection) -> None:
@@ -821,12 +861,14 @@ def apply_ip_history(
     返回本次新增/失效的地址，调用方可据此重算相关登录事件。
     """
     scope = scope if scope in IP_HISTORY_SCOPES else "target"
+    at = _history_ts(at)
+    initial_from = _history_ts(initial_from) if initial_from else None
     ips: list[str] = []
     for item in current_ips or []:
         ip = _history_ip(item)
         if ip and ip not in ips:
             ips.append(ip)
-    if not ips:
+    if not at or not ips:
         return {"added": [], "closed": []}  # 探测/解析为空时不清空历史，避免误解封
     with _write_lock, get_conn() as conn:
         if scope == "target":
@@ -883,12 +925,13 @@ def close_target_ip_history(target_id: int, at: str | None = None) -> None:
 def ip_history_covers(conn: sqlite3.Connection, ip: str, ts: str) -> bool:
     """判断 ip 在时间点 ts 是否落在某段已记录的生效区间内（左闭右开）。"""
     normalized = _history_ip(ip)
-    if not normalized or not ts:
+    stamp = _history_ts(ts)
+    if not normalized or not stamp:
         return False
     row = conn.execute(
         "SELECT 1 FROM ip_history WHERE ip = ? AND effective_from <= ? "
         "AND (effective_to IS NULL OR effective_to > ?) LIMIT 1",
-        (normalized, ts, ts),
+        (normalized, stamp, stamp),
     ).fetchone()
     return row is not None
 
@@ -924,15 +967,16 @@ def earliest_record_ts(ip: str = "") -> str:
                 "SELECT MIN(ts) AS ts FROM login_events WHERE ip = ?", (normalized,)
             ).fetchone()
             if row and row["ts"]:
-                times.append(str(row["ts"]))
+                times.append(_history_ts(row["ts"]))
             row = conn.execute(
                 "SELECT MIN(effective_from) AS ts FROM ip_history WHERE ip = ?", (normalized,)
             ).fetchone()
             if row and row["ts"]:
-                times.append(str(row["ts"]))
+                times.append(_history_ts(row["ts"]))
         row = conn.execute("SELECT MIN(ts) AS ts FROM logs").fetchone()
         if row and row["ts"]:
-            times.append(str(row["ts"]))
+            times.append(_history_ts(row["ts"]))
+    times = [item for item in times if item]
     return min(times) if times else ""
 
 

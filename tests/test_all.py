@@ -1660,19 +1660,21 @@ def case_ip_history(root: Path) -> None:
     )
     assert tid and not err
     t1, t2, t3 = "2026-12-01 08:00:00", "2026-12-02 08:00:00", "2026-12-03 08:00:00"
+    # 旧日志可能用 ISO 的 T 分隔，回填时须统一成空格格式才能正确做时间比较
+    t1_iso, t2_iso = "2026-12-01T08:00:00", "2026-12-02T08:00:00"
     with db.get_conn() as conn:
         conn.executemany(
             "INSERT INTO logs(ts, level, message) VALUES (?, 'INFO', ?)",
             [
                 ("2026-12-01 07:00:00", "监测守护启动"),
-                (t1, "[wifi] IP 变化：192.0.2.10 → 192.0.2.20；解析"),
-                (t2, "[wifi] IP 变化：192.0.2.20 → 192.0.2.30；解析"),
+                (t1_iso, "[wifi] IP 变化：192.0.2.10 → 192.0.2.20；解析"),
+                (t2_iso, "[wifi] IP 变化：192.0.2.20 → 192.0.2.30；解析"),
             ],
         )
         conn.execute(
             "INSERT OR REPLACE INTO target_state(target_id, ips, last_change, last_check, last_error) "
             "VALUES (?, ?, ?, ?, '')",
-            (tid, '["192.0.2.30"]', t2, t2),
+            (tid, '["192.0.2.30"]', t2_iso, t2_iso),
         )
     db.init_db()
     by_ip = {row["ip"]: row for row in db.list_ip_history(scope="target")}
@@ -1682,6 +1684,19 @@ def case_ip_history(root: Path) -> None:
     assert by_ip["192.0.2.20"]["effective_from"] == t1 and by_ip["192.0.2.20"]["effective_to"] == t2
     assert by_ip["192.0.2.30"]["effective_from"] == t2 and by_ip["192.0.2.30"]["effective_to"] is None
     assert by_ip["192.0.2.20"]["target_id"] == tid and by_ip["192.0.2.20"]["label"] == "wifi"
+
+    # 已入库的旧格式区间在 init_db 时被归一化，并清掉重算标记让事件重新研判
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE ip_history SET effective_from = ? WHERE ip = ?", (t1_iso, "192.0.2.20")
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO state(key, value) VALUES (?, '1')", (db.RECLASS_STATE_KEY,)
+        )
+    db.init_db()
+    normalized = [row for row in db.list_ip_history(scope="target") if row["ip"] == "192.0.2.20"][0]
+    assert normalized["effective_from"] == t1
+    assert db.get_state(db.RECLASS_STATE_KEY, "") == "", "边界修正后应触发历史事件重算"
 
     # 区间左闭右开：生效时刻算在区间内，失效时刻不算
     with db.get_conn() as conn:

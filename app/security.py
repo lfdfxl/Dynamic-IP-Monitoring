@@ -58,7 +58,7 @@ ALERT_FREQUENCIES = (
 )
 ALERT_INTERVAL_SECONDS = {"immediate": 0, "10m": 600, "30m": 1800, "hourly": 3600}
 ALERT_LOOKBACK_HOURS = 24  # 首次采集历史日志时，超过这个时间的事件只归档不发告警邮件
-RECLASS_STATE_KEY = "security_ip_history_reclass"  # 升级后按时间区间重算历史事件的一次性标记
+RECLASS_STATE_KEY = db.RECLASS_STATE_KEY  # 升级后按时间区间重算历史事件的一次性标记
 
 DEFAULT_AUTH_LOGS = ("/var/log/auth.log", "/var/log/secure")
 DEFAULT_FAIL2BAN_LOG = "/var/log/fail2ban.log"
