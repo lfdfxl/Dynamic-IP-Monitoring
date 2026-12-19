@@ -1799,7 +1799,20 @@ def case_ip_history(root: Path) -> None:
     assert server_rows[new_server]["effective_from"] == "2026-12-20 00:00:00"
     assert server_rows[new_server]["effective_to"] is None
 
-    # 探测失败不改变既有记录、不中断监测
+    # 配置的检测地址不可达时自动回退到其它内置回显服务（如海外源被墙的服务器）
+    def fake_probe(cfg: dict) -> tuple[str, str]:
+        source = cfg.get("host_ip_check_url")
+        if source == "ipify":
+            return "", "ConnectionError"
+        if source == "3322":
+            return "203.0.113.59", ""
+        return "", "failed"
+
+    db.set_settings({"host_ip_check_url": "ipify"})
+    with mock.patch.object(monitor_module, "public_ip", side_effect=fake_probe):
+        assert monitor_module.detect_server_ip(db.get_all_settings()) == ("203.0.113.59", "")
+
+    # 探测全部失败不改变既有记录、不中断监测
     with mock.patch.object(monitor_module, "public_ip", return_value=("", "超时")):
         failed = monitor_module.sync_server_ip(db.get_all_settings(), "2026-12-20 01:00:00")
     assert not failed["ok"] and db.get_state("server_public_ip") == new_server

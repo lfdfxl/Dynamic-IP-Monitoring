@@ -9,7 +9,7 @@ from typing import Any
 from . import db, dns_providers, security
 from .ddns import resolve_dns
 from .fail2ban import apply_whitelist, build_ignore_list, ipv6_settings
-from .mailer import public_ip, send_update_mail
+from .mailer import IP_CHECK_SERVICES, public_ip, send_update_mail
 from .probe import resolve_ipv6_source
 
 MAX_WORKERS = 8
@@ -46,13 +46,32 @@ def _resolve_target(
     return result.ips, result.note
 
 
+def detect_server_ip(settings: dict[str, str]) -> tuple[str, str]:
+    """探测服务器公网 IPv4：优先用配置的检测地址，失败时依次尝试其它内置回显服务。"""
+    ip, error = public_ip(settings)
+    if ip:
+        return ip, ""
+    first_error = error or "公网 IP 探测失败"
+    current = (settings.get("host_ip_check_url") or "").strip()
+    for key in IP_CHECK_SERVICES:
+        if key == current:
+            continue
+        fallback = dict(settings)
+        fallback["host_ip_check_url"] = key
+        fallback["host_ip_check_url_custom"] = ""
+        ip, _ = public_ip(fallback)
+        if ip:
+            return ip, ""
+    return "", first_error
+
+
 def sync_server_ip(settings: dict[str, str], at: str) -> dict[str, Any]:
     """通过外网回显服务探测服务器自身公网 IPv4，并把生效区间写入 ip_history。
 
     首次探测到某个地址时，生效起点按库里该 IP 相关的最早记录估算（服务器公网 IP 通常长期固定）；
     地址变化时关闭旧区间、开启新区间，并按时间点重算该 IP 的登录事件级别。
     """
-    ip, error = public_ip(settings)
+    ip, error = detect_server_ip(settings)
     if not ip:
         previous_error = db.get_state("server_public_ip_error", "")
         if error and error != previous_error:
