@@ -27,9 +27,14 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
 .sec-bar i{display:block;height:100%;background:var(--danger);border-radius:999px}
 .bar-cell{display:flex;align-items:center;gap:8px;min-width:130px}
 .bar-cell b{width:34px;text-align:right;font-variant-numeric:tabular-nums}
-.sec-criteria{list-style:none;padding:0;margin:0;display:grid;gap:8px}
-.sec-criteria li{background:var(--surface-soft);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font-size:12.5px;line-height:1.65;color:var(--text-2)}
-.sec-criteria b{color:var(--text)}
+.mixbar{display:flex;height:10px;min-width:120px;border-radius:999px;overflow:hidden;background:#f1f5f9}
+.mixbar i{display:block;height:100%}
+.mixbar i.succ{background:#10b981}
+.mixbar i.fail{background:#ef4444}
+.mix-pct{display:flex;gap:10px;font-size:11.5px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums}
+.mix-pct b{font-weight:600;color:var(--text-2)}
+.sec-matrix td,.sec-matrix th{white-space:nowrap}
+.sec-matrix td.num{font-variant-numeric:tabular-nums}
 .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:14px;font-size:13px;color:var(--muted);flex-wrap:wrap}
 .pager a,.pager span.pg{padding:4px 10px;border:1px solid var(--border);border-radius:6px;text-decoration:none;color:var(--text);background:#fff}
 .pager span.pg{background:var(--primary);color:#fff;border-color:var(--primary)}
@@ -123,44 +128,102 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
   <a href="#sec-sources">攻击来源</a>
   <a href="#sec-ip-history">IP 生效记录</a>
   <a href="#sec-detail">事件明细</a>
-  <a href="#sec-rules">判定标准</a>
   <a href="#sec-settings">监测设置</a>
 </div>
 
 <section class="card" id="sec-kpi">
-  <h2>安全概览 <span class="muted small-text" style="font-weight:500;">{{ period.label }} · 共 {{ stats.total }} 条事件</span></h2>
-  <div class="stat-grid" style="margin-bottom:0;">
+  <h2>安全概览 <span class="muted small-text" style="font-weight:500;">{{ period.label }} · 登录行为 {{ stats.login_total }} 次（成功 {{ stats.success }} / 失败 {{ stats.failure }}）· 封禁 {{ stats.ban }} 次</span></h2>
+  {% set rows = stats.breakdown %}
+  {% set normal = rows[0] %}
+  {% set abnormal = rows[1] %}
+  {% set malicious = rows[2] %}
+  <div class="stat-grid" style="margin-bottom:18px;">
     <div class="stat-card">
-      <div class="k">登录事件</div>
-      <div class="v">{{ stats.success + stats.failure }}</div>
-      <div class="sub">成功 {{ stats.success }} · 失败 {{ stats.failure }}</div>
+      <div class="k">登录行为总数</div>
+      <div class="v">{{ stats.login_total }}</div>
+      <div class="sub">成功 {{ stats.success }} 次（{{ stats.success_pct }}%）· 失败 {{ stats.failure }} 次（{{ stats.failure_pct }}%）</div>
     </div>
     <div class="stat-card">
-      <div class="k">正常登录</div>
-      <div class="v ok">{{ stats.normal_success }}</div>
-      <div class="sub">可信来源成功登录</div>
+      <div class="k">正常</div>
+      <div class="v ok">{{ normal.login_total }}</div>
+      <div class="sub">占全部登录 {{ normal.login_pct }}% · 成功 {{ normal.success }} / 失败 {{ normal.failure }}</div>
     </div>
     <div class="stat-card {{ 'accent-err' if stats.abnormal_success else '' }}">
-      <div class="k">异常成功登录</div>
-      <div class="v {{ 'err' if stats.abnormal_success else 'ok' }}">{{ stats.abnormal_success }}</div>
-      <div class="sub">{{ '需要立即核查' if stats.abnormal_success else '无异常成功记录' }}</div>
+      <div class="k">异常</div>
+      <div class="v {{ 'warn' if abnormal.login_total else '' }}">{{ abnormal.login_total }}</div>
+      <div class="sub">占全部登录 {{ abnormal.login_pct }}% · 成功 <strong class="{{ 'err' if abnormal.success else '' }}">{{ abnormal.success }}</strong> / 失败 {{ abnormal.failure }}</div>
     </div>
     <div class="stat-card">
-      <div class="k">异常登录尝试</div>
-      <div class="v {{ 'warn' if stats.abnormal_failure else '' }}">{{ stats.abnormal_failure }}</div>
-      <div class="sub">未达恶意阈值的失败尝试</div>
-    </div>
-    <div class="stat-card">
-      <div class="k">恶意攻击事件</div>
-      <div class="v {{ 'err' if stats.malicious_count else 'ok' }}">{{ stats.malicious_count }}</div>
-      <div class="sub">爆破 / 枚举 / 封禁</div>
+      <div class="k">恶意</div>
+      <div class="v {{ 'err' if malicious.login_total else 'ok' }}">{{ malicious.login_total }}</div>
+      <div class="sub">占全部登录 {{ malicious.login_pct }}% · 成功 {{ malicious.success }} / 失败 {{ malicious.failure }}{% if malicious.ban %} · 封禁 {{ malicious.ban }} 次{% endif %}</div>
     </div>
     <div class="stat-card">
       <div class="k">攻击来源 IP</div>
       <div class="v {{ 'err' if stats.attack_ips else '' }}">{{ stats.attack_ips }}</div>
-      <div class="sub">封禁 {{ stats.ban }} 次 · 共 {{ stats.ip_count }} 个来源 IP</div>
+      <div class="sub">共 {{ stats.ip_count }} 个来源 IP · 封禁 {{ stats.ban }} 次</div>
     </div>
   </div>
+
+  <h3>登录行为构成（{{ period.label }}）</h3>
+  <div class="table-wrap">
+    <table class="sec-matrix">
+      <thead>
+        <tr>
+          <th style="width:88px;">级别</th>
+          <th style="width:118px;">成功登录</th>
+          <th style="width:118px;">失败登录</th>
+          <th style="width:122px;">封禁（不计入）</th>
+          <th style="width:112px;">登录行为小计</th>
+          <th style="width:118px;">占全部登录</th>
+          <th>成功 / 失败构成</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in rows %}
+        <tr>
+          <td><span class="tag {{ 'ok' if row.severity == 'normal' else ('warn' if row.severity == 'abnormal' else 'err') }}">{{ row.label }}</span></td>
+          <td class="num"><strong>{{ row.success }}</strong> <span class="muted small-text">次</span> <span class="muted small-text">（{{ row.success_pct }}%）</span></td>
+          <td class="num"><strong>{{ row.failure }}</strong> <span class="muted small-text">次</span> <span class="muted small-text">（{{ row.failure_pct }}%）</span></td>
+          <td class="num">{{ row.ban }} <span class="muted small-text">次</span></td>
+          <td class="num"><strong>{{ row.login_total }}</strong> <span class="muted small-text">次</span></td>
+          <td class="num"><strong>{{ row.login_pct }}%</strong></td>
+          <td>
+            {% if row.login_total %}
+            <div class="mixbar" title="{{ row.label }}：成功 {{ row.success }} 次 / 失败 {{ row.failure }} 次">
+              <i class="succ" style="width:{{ row.success_pct }}%;"></i>
+              <i class="fail" style="width:{{ row.failure_pct }}%;"></i>
+            </div>
+            <div class="mix-pct"><span>成功 <b>{{ row.success_pct }}%</b></span><span>失败 <b>{{ row.failure_pct }}%</b></span></div>
+            {% else %}
+            <span class="muted small-text">—</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        <tr>
+          <td><span class="tag muted">合计</span></td>
+          <td class="num"><strong>{{ stats.success }}</strong> <span class="muted small-text">次</span> <span class="muted small-text">（{{ stats.success_pct }}%）</span></td>
+          <td class="num"><strong>{{ stats.failure }}</strong> <span class="muted small-text">次</span> <span class="muted small-text">（{{ stats.failure_pct }}%）</span></td>
+          <td class="num">{{ stats.ban }} <span class="muted small-text">次</span></td>
+          <td class="num"><strong>{{ stats.login_total }}</strong> <span class="muted small-text">次</span></td>
+          <td class="num"><strong>{{ 100 if stats.login_total else 0 }}%</strong></td>
+          <td>
+            {% if stats.login_total %}
+            <div class="mixbar" title="合计：成功 {{ stats.success }} 次 / 失败 {{ stats.failure }} 次">
+              <i class="succ" style="width:{{ stats.success_pct }}%;"></i>
+              <i class="fail" style="width:{{ stats.failure_pct }}%;"></i>
+            </div>
+            <div class="mix-pct"><span>成功 <b>{{ stats.success_pct }}%</b></span><span>失败 <b>{{ stats.failure_pct }}%</b></span></div>
+            {% else %}
+            <span class="muted small-text">—</span>
+            {% endif %}
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="hint">成功/失败百分比 = 该级别内的成功或失败登录占该级别登录行为的比例；「占全部登录」= 该级别登录行为占所选时间段全部登录行为（成功 + 失败）的比例。封禁是 fail2ban 的处置动作，单独计数。</div>
 </section>
 
 <section class="card" id="sec-trend">
@@ -301,7 +364,7 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
 
 <section class="card" id="sec-detail">
   <h2>登录与安全事件明细（共 {{ result.total }} 条，第 {{ result.page }} / {{ result.pages }} 页）</h2>
-  <form method="get" action="{{ url_for('security_view') }}" class="filters" style="margin-bottom:14px;">
+  <form method="get" action="{{ url_for('security_view') }}#sec-detail" class="filters" style="margin-bottom:14px;">
     <input type="hidden" name="range" value="{{ period.preset }}">
     {% if period.preset == 'custom' %}
     <input type="hidden" name="start" value="{{ period.start }}">
@@ -340,7 +403,7 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
     </div>
     <button type="submit" class="secondary">筛选</button>
     {% if severity or source or event_type or keyword %}
-    <a class="btn ghost" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None) }}">清除筛选</a>
+    <a class="btn ghost" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None) }}#sec-detail">清除筛选</a>
     {% endif %}
   </form>
   <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
@@ -381,27 +444,12 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
 
   <div class="pager">
     <span>每页 {{ result.per_page }} 条，共 {{ result.total }} 条</span>
-    <a class="{{ 'off' if result.page <= 1 }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=1) }}">首页</a>
-    <a class="{{ 'off' if result.page <= 1 }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.page - 1) }}">上一页</a>
+    <a class="{{ 'off' if result.page <= 1 }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=1) }}#sec-detail">首页</a>
+    <a class="{{ 'off' if result.page <= 1 }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.page - 1) }}#sec-detail">上一页</a>
     <span class="pg">{{ result.page }}</span>
-    <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.page + 1) }}">下一页</a>
-    <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.pages) }}">末页</a>
+    <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.page + 1) }}#sec-detail">下一页</a>
+    <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.pages) }}#sec-detail">末页</a>
   </div>
-</section>
-
-<section class="card" id="sec-rules">
-  <details class="fold">
-    <summary>判定标准与数据来源说明</summary>
-    <ul class="sec-criteria">
-      <li><b>数据来源：</b>SSH 登录日志（<code>auth.log</code> / <code>secure</code> 中的 Accepted、Failed、Invalid user）、fail2ban 封禁日志、管理后台登录记录，统一写入 SQLite 的 <code>login_events</code> 表，最多保留最近 {{ keep }} 条。</li>
-      <li><b>可信来源：</b>「监测设置」中的可信来源网段 + 固定 IP + 当前 fail2ban 白名单地址 + 回环地址（127.0.0.1/8、::1/128），以及按事件发生时间点命中的「IP 生效记录」（监测目标历史动态 IP、服务器自身公网 IP）。IP 变更后，旧地址只在其生效时间段内被视为可信，历史登录不会被追溯误判。</li>
-      <li><b>正常：</b>可信来源的成功登录（不再因登录前失败次数 ≥ 3 被升级为恶意）。</li>
-      <li><b>异常：</b>登录失败但未达到下方恶意阈值；可信来源的登录失败（不触发恶意阈值）；或非可信来源登录成功（<b>异常成功登录</b>，页面顶部红色告警并可选发送邮件）；或可信来源被 fail2ban 封禁（提示检查白名单是否生效）。</li>
-      <li><b>恶意：</b>非可信来源同一 IP 10 分钟内登录失败 ≥ 5 次；或尝试 ≥ 3 个不同用户名；或无效用户名尝试 ≥ 3 次；或失败 ≥ 3 次后登录成功（疑似爆破成功）；或 fail2ban 封禁记录。</li>
-      <li><b>IP 生效记录：</b>每次监测到目标 IP 变化都会把地址、生效时间、失效时间写入 SQLite 的 <code>ip_history</code> 表；服务器自身公网 IP 通过外网回显服务探测后同样入库，升级时会从历史「IP 变化」日志回填。</li>
-      <li><b>时间范围：</b>支持近 1 天 / 7 天 / 30 天 / 90 天快捷切换，也可选择任意起止日期（最长 366 天）进行查询、统计与 CSV 导出。</li>
-    </ul>
-  </details>
 </section>
 
 <form method="post" id="security-settings-form" action="{{ url_for('security_settings') }}" data-unsaved>

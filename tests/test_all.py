@@ -1103,6 +1103,22 @@ def case_security(root: Path) -> None:
     assert st["normal_success"] >= 2 and st["abnormal_success"] >= 2
     assert st["ban"] >= 2 and st["attack_ips"] >= 2 and st["malicious_count"] >= 4
     assert st["max_daily"] == st["total"] and sum(st["hours"]) == st["total"]
+    assert st["login_total"] == st["success"] + st["failure"]
+    if st["login_total"]:
+        assert st["success_pct"] == round(st["success"] / st["login_total"] * 100, 1)
+    breakdown = {row["severity"]: row for row in st["breakdown"]}
+    assert set(breakdown) == {"normal", "abnormal", "malicious"}
+    assert sum(row["login_total"] for row in breakdown.values()) == st["login_total"]
+    assert sum(row["success"] for row in breakdown.values()) == st["success"]
+    assert sum(row["failure"] for row in breakdown.values()) == st["failure"]
+    assert sum(row["ban"] for row in breakdown.values()) == st["ban"]
+    for row in breakdown.values():
+        if row["login_total"]:
+            assert abs(row["success_pct"] + row["failure_pct"] - 100.0) <= 0.2
+            assert row["success_pct"] == round(row["success"] / row["login_total"] * 100, 1)
+    empty_st = sec.stats("2020-01-01 00:00:00", "2020-01-01 23:59:59")
+    assert empty_st["login_total"] == 0 and empty_st["success_pct"] == 0.0
+    assert all(row["login_pct"] == 0.0 and row["success_pct"] == 0.0 for row in empty_st["breakdown"])
     assert any(item["ip"] == "198.51.100.20" for item in st["top_ips"])
     assert st["top_ips"] == sorted(
         st["top_ips"],
@@ -1180,6 +1196,9 @@ def case_security(root: Path) -> None:
     assert "安全监测" in html and "time-range" not in html
     assert "近 1 天" in html and "近 90 天" in html and 'type="date"' in html
     assert "sec-alert" in html and "异常成功登录" in html
+    assert "登录行为构成" in html and "占全部登录" in html and "封禁（不计入）" in html
+    assert 'action="/security#sec-detail"' in html and "#sec-detail" in html
+    assert "判定标准与数据来源说明" not in html and 'id="sec-rules"' not in html
     assert 'action="/security/collect"' in html and 'id="security-settings-form"' in html
     assert html.count('form="security-settings-form"') == 1 and "save-bar" in html
     for path in (

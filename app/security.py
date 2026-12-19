@@ -1063,12 +1063,40 @@ def stats(start: str, end: str) -> dict[str, Any]:
         item["bar_pct"] = round(item["failures"] / max_failures * 100, 1) if max_failures else 0.0
 
     success_total = by_type.get("success", 0)
+    failure_total = by_type.get("failure", 0)
+    ban_total = by_type.get("ban", 0)
+    login_total = success_total + failure_total
     normal_success = by_combo.get(("normal", "success"), 0)
     abnormal_success = sum(
         by_combo.get((sev, "success"), 0) for sev in ("abnormal", "malicious")
     )
     abnormal_failure = by_combo.get(("abnormal", "failure"), 0)
     malicious_failure = by_combo.get(("malicious", "failure"), 0)
+
+    def pct(part: int, whole: int) -> float:
+        return round(part / whole * 100, 1) if whole else 0.0
+
+    breakdown: list[dict[str, Any]] = []
+    for sev in SEVERITIES:
+        s = by_combo.get((sev, "success"), 0)
+        f = by_combo.get((sev, "failure"), 0)
+        b = by_combo.get((sev, "ban"), 0)
+        login = s + f
+        breakdown.append(
+            {
+                "severity": sev,
+                "label": SEVERITY_LABELS[sev],
+                "success": s,
+                "failure": f,
+                "ban": b,
+                "total": s + f + b,
+                "login_total": login,
+                "success_pct": pct(s, login),
+                "failure_pct": pct(f, login),
+                "login_pct": pct(login, login_total),
+                "event_pct": pct(s + f + b, sum(by_severity.values())),
+            }
+        )
 
     return {
         "start": start,
@@ -1078,8 +1106,12 @@ def stats(start: str, end: str) -> dict[str, Any]:
         "by_type": by_type,
         "by_source": by_source,
         "success": success_total,
-        "failure": by_type.get("failure", 0),
-        "ban": by_type.get("ban", 0),
+        "failure": failure_total,
+        "ban": ban_total,
+        "login_total": login_total,
+        "success_pct": pct(success_total, login_total),
+        "failure_pct": pct(failure_total, login_total),
+        "breakdown": breakdown,
         "normal_count": by_severity.get("normal", 0),
         "abnormal_count": by_severity.get("abnormal", 0),
         "malicious_count": by_severity.get("malicious", 0),
