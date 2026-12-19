@@ -346,6 +346,10 @@ dialog::backdrop{background:rgba(15,23,42,.45)}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
         <span>运行日志</span>
       </a>
+      <a class="nav-item {% if active == 'security' %}active{% endif %}" href="{{ url_for('security_view') }}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 2.9 8.2 7 9 4.1-.8 7-4.6 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
+        <span>安全监测</span>
+      </a>
       <a class="nav-item {% if active == 'settings' %}active{% endif %}" href="{{ url_for('settings') }}">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
         <span>系统设置</span>

@@ -120,6 +120,18 @@
 {% endblock %}
 
 {% block content %}
+{% if security_alerts and security_alerts.count %}
+<section class="ov-card" style="border-color:#fca5a5;background:linear-gradient(100deg,#fef2f2,#fff);margin-bottom:16px;" role="alert">
+  <div class="ov-card-head" style="margin-bottom:6px;">
+    <h2 style="color:#b91c1c;">安全告警：近 7 天发现 {{ security_alerts.count }} 起异常成功登录</h2>
+    <a class="ov-link" style="color:#b91c1c;" href="{{ url_for('security_view') }}#sec-alert">立即查看 →</a>
+  </div>
+  {% set alert_latest = security_alerts.events[0] %}
+  <p style="margin:0;font-size:13px;color:#7f1d1d;line-height:1.7;">
+    最近一起：{{ alert_latest.ts }} · {{ alert_latest.username or '未知用户' }} · {{ alert_latest.ip }} · {{ alert_latest.reason }}
+  </p>
+</section>
+{% endif %}
 {% if total_targets == 0 %}
   {% set status_cls = 'empty' %}
 {% elif error_targets > 0 %}

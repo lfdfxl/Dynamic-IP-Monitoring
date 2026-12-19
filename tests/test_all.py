@@ -423,7 +423,9 @@ def case_settings_schema(root: Path) -> None:
     sections = {spec["section"] for spec in SETTINGS_SCHEMA.values()}
     assert sections <= set(SECTION_META)
     assert {key for key, spec in SETTINGS_SCHEMA.items() if spec["type"] == "checkbox"} == set(SCHEMA_CHECKBOX_KEYS)
-    assert SCHEMA_CHECKBOX_KEYS == {"write_port", "simulate", "mail_enabled"}
+    assert SCHEMA_CHECKBOX_KEYS == {
+        "write_port", "simulate", "mail_enabled", "security_enabled", "security_alert_mail",
+    }
     for key, spec in SETTINGS_SCHEMA.items():
         assert spec["label"].strip(), key
         assert spec["type"] in valid_types, key
@@ -837,7 +839,7 @@ def url_for_password_ok(html: str) -> bool:
 
 
 def case_monitor(root: Path) -> None:
-    db.set_settings({"simulate": "1", "mail_enabled": "0", "fixed_ips": "192.0.2.1"})
+    db.set_settings({"simulate": "1", "mail_enabled": "0", "fixed_ips": "192.0.2.1", "security_enabled": "0"})
     db.save_target({"source": "dns", "host": "a.example.com", "record_type": "A", "label": "A"})
     db.save_target({"source": "dns", "host": "b.example.com", "record_type": "AAAA", "label": "AAAA"})
     aid, _ = db.save_account("cloudflare", "CF", {"api_token": "x"})
@@ -963,6 +965,684 @@ def case_log_analysis(root: Path) -> None:
     assert db.get_logs(10) == [] or db.get_logs(10)[0]["message"] == "运行日志已被手动清空"
 
 
+def case_security(root: Path) -> None:
+    """登录安全监测：日志解析、分类规则、增量采集、统计查询、告警邮件与页面路由。"""
+    from datetime import datetime
+
+    from app import security as sec
+    from app import web as web_module
+
+    now = datetime(2026, 12, 19, 15, 0, 0)
+
+    # ---- 日志解析 ----
+    ev = sec.parse_auth_line(
+        "Dec 19 14:00:00 srv sshd[123]: Accepted publickey for root from 203.0.113.10 port 51234 ssh2: RSA SHA256:x",
+        now,
+    )
+    assert ev and ev["ts"] == "2026-12-19 14:00:00" and ev["source"] == "ssh"
+    assert ev["event_type"] == "success" and ev["username"] == "root" and ev["ip"] == "203.0.113.10" and ev["port"] == 51234
+    ev = sec.parse_auth_line(
+        "2026-12-19T14:01:02.123456+08:00 srv sshd[9]: Failed password for invalid user admin from 2001:db8::5 port 2222 ssh2",
+        now,
+    )
+    assert ev["ts"] == "2026-12-19 14:01:02" and ev["event_type"] == "failure"
+    assert ev["is_invalid"] == 1 and ev["username"] == "admin" and ev["ip"] == "2001:db8::5"
+    ev = sec.parse_auth_line("Dec 19 14:03:00 srv sshd[9]: Failed password for root from 198.51.100.8 port 22 ssh2", now)
+    assert ev["is_invalid"] == 0 and ev["username"] == "root" and ev["event_type"] == "failure"
+    assert sec.parse_auth_line("Dec 19 14:03:00 srv sshd[9]: Connection closed by 198.51.100.8 port 22", now) is None
+    assert sec.parse_auth_line("garbage line", now) is None
+    # 无年份 syslog 跨年：1 月 1 日看到 12 月 31 日应归到上一年
+    ev = sec.parse_auth_line(
+        "Dec 31 23:59:00 srv sshd[9]: Accepted password for root from 203.0.113.1 port 22 ssh2",
+        datetime(2027, 1, 1, 0, 5, 0),
+    )
+    assert ev["ts"] == "2026-12-31 23:59:00"
+    # fail2ban：只收 Ban，忽略 Unban/Found
+    f2b = sec.parse_fail2ban_line(
+        "2026-12-19 14:05:00,123 fail2ban.actions        [1234]: NOTICE  [sshd] Ban 198.51.100.9", now
+    )
+    assert f2b and f2b["ts"] == "2026-12-19 14:05:00" and f2b["event_type"] == "ban"
+    assert f2b["ip"] == "198.51.100.9" and f2b["detail"] == "fail2ban 封禁（sshd）"
+    assert sec.parse_fail2ban_line(
+        "2026-12-19 14:06:00,123 fail2ban.actions [1]: NOTICE  [sshd] Unban 198.51.100.9", now
+    ) is None
+    assert sec.parse_fail2ban_line(
+        "2026-12-19 14:07:00,123 fail2ban.actions [1]: NOTICE  [sshd] Restore Ban 198.51.100.9", now
+    ) is None
+
+    # ---- 分类规则 ----
+    db.set_settings({"security_trusted_ips": "203.0.113.0/24", "security_alert_mail": "0"})
+
+    def add(ts, source, etype, username="", ip="", detail="", invalid=0):
+        nets = sec.trusted_networks(db.get_all_settings())
+        with db.get_conn() as conn:
+            return sec._ingest_one(
+                conn,
+                {"ts": ts, "source": source, "event_type": etype, "username": username, "ip": ip,
+                 "port": 0, "is_invalid": invalid, "detail": detail},
+                nets, ts,
+            )
+
+    first = add("2026-12-19 10:00:00", "ssh", "failure", "root", "198.51.100.20", "SSH password 失败")
+    assert first["severity"] == "abnormal" and first["reason"] == "登录认证失败"
+    assert add("2026-12-19 10:00:00", "ssh", "failure", "root", "198.51.100.20", "SSH password 失败") is None  # 去重
+    last = first
+    for minute in range(1, 5):
+        last = add(f"2026-12-19 10:0{minute}:00", "ssh", "failure", "root", "198.51.100.20", "SSH password 失败")
+    # 窗口内第 5 次失败达到暴力破解阈值，前面事件保持原分类（入库时判定）
+    assert last["severity"] == "malicious" and "暴力破解" in last["reason"]
+
+    # 无效用户名枚举：3 次触发恶意
+    third = None
+    for index in range(3):
+        third = add(f"2026-12-19 10:2{index}:00", "ssh", "failure", f"baduser{index}", "198.51.100.21",
+                    "SSH 无效用户失败", invalid=1)
+    assert third["severity"] == "malicious" and "账号枚举" in third["reason"]
+
+    # 密码喷洒：同一 IP 3 个不同用户名
+    spray = None
+    for index in range(3):
+        spray = add(f"2026-12-19 10:3{index}:00", "ssh", "failure", f"user{index}", "198.51.100.22", "SSH password 失败")
+    assert spray["severity"] == "malicious" and ("密码喷洒" in spray["reason"] or "暴力破解" in spray["reason"])
+
+    trusted = add("2026-12-19 11:00:00", "ssh", "success", "root", "203.0.113.5", "SSH publickey 成功")
+    assert trusted["severity"] == "normal" and "可信来源" in trusted["reason"]
+    untrusted = add("2026-12-19 11:01:00", "ssh", "success", "root", "192.0.2.77", "SSH password 成功")
+    assert untrusted["severity"] == "abnormal" and "非可信来源" in untrusted["reason"]
+    # fail2ban 当前白名单地址也算可信来源
+    db.set_state("current_ignore", "127.0.0.1/8 192.0.2.0/24")
+    trusted2 = add("2026-12-19 11:02:00", "ssh", "success", "root", "192.0.2.80", "SSH publickey 成功")
+    assert trusted2["severity"] == "normal"
+    db.set_state("current_ignore", "")
+    # 失败 3 次后登录成功 → 恶意
+    for minute in range(3):
+        add(f"2026-12-19 11:1{minute}:00", "ssh", "failure", "root", "198.51.100.30", "SSH password 失败")
+    hijack = add("2026-12-19 11:14:00", "ssh", "success", "root", "198.51.100.30", "SSH password 成功")
+    assert hijack["severity"] == "malicious" and "爆破成功" in hijack["reason"]
+    ban = add("2026-12-19 11:20:00", "fail2ban", "ban", "", "198.51.100.31", "fail2ban 封禁（sshd）")
+    assert ban["severity"] == "malicious" and "封禁" in ban["reason"]
+
+    # ---- 增量采集 ----
+    auth_file = root / "auth.log"
+    f2b_file = root / "fail2ban.log"
+    auth_file.write_text(
+        "Dec 19 14:10:00 srv sshd[1]: Accepted publickey for root from 203.0.113.5 port 50000 ssh2: RSA x\n"
+        "Dec 19 14:11:00 srv sshd[1]: Failed password for root from 198.51.100.50 port 40000 ssh2\n"
+        "Dec 19 14:12:00 srv sshd[1]: Connection closed by 198.51.100.50 port 40000\n",
+        encoding="utf-8",
+    )
+    f2b_file.write_text(
+        "2026-12-19 14:13:00,123 fail2ban.actions        [99]: NOTICE  [sshd] Ban 198.51.100.51\n",
+        encoding="utf-8",
+    )
+    db.set_settings({
+        "security_auth_log": str(auth_file),
+        "security_fail2ban_log": str(f2b_file),
+        "security_trusted_ips": "203.0.113.0/24",
+        "security_alert_mail": "0",
+    })
+    settings = db.get_all_settings()
+    first_collect = sec.collect(settings, now=now)
+    assert first_collect["new"] == 3 and len(first_collect["files"]) == 2
+    assert sec.collect(settings, now=now)["new"] == 0, "游标生效，重复采集不应产生新事件"
+    with auth_file.open("a", encoding="utf-8") as handle:
+        handle.write("Dec 19 14:59:00 srv sshd[1]: Accepted password for root from 192.0.2.99 port 22 ssh2\n")
+    # 文件末尾未写完的半行要留到下一轮；写完换行后才会入库
+    with auth_file.open("a", encoding="utf-8") as handle:
+        handle.write("Dec 19 14:58:00 srv sshd[1]: Failed password for root from 192.0.2.98 port 22 ssh2")
+    third_collect = sec.collect(settings, now=now)
+    assert third_collect["new"] == 1 and third_collect["abnormal_success"] == 1
+    with auth_file.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+    fourth = sec.collect(settings, now=now)
+    assert fourth["new"] == 1
+
+    # ---- 统计与筛选 ----
+    st = sec.stats("2026-12-19 00:00:00", "2026-12-19 23:59:59")
+    assert st["total"] >= 12 and len(st["daily"]) == 1
+    assert st["normal_success"] >= 2 and st["abnormal_success"] >= 2
+    assert st["ban"] >= 2 and st["attack_ips"] >= 2 and st["malicious_count"] >= 4
+    assert st["max_daily"] == st["total"] and sum(st["hours"]) == st["total"]
+    assert any(item["ip"] == "198.51.100.20" for item in st["top_ips"])
+    assert st["top_ips"] == sorted(
+        st["top_ips"],
+        key=lambda x: (x["malicious"], x["failures"], x["successes"], x["last_seen"]),
+        reverse=True,
+    )
+    query = sec.query_events(severity="malicious", start="2026-12-19 00:00:00", end="2026-12-19 23:59:59")
+    assert query["total"] >= 4 and all(row["severity"] == "malicious" for row in query["rows"])
+    assert sec.query_events(keyword="192.0.2.77")["total"] == 1
+    assert sec.query_events(keyword="%")["total"] == 0
+    assert sec.query_events(source="web")["total"] == 0
+    csv_text = sec.events_csv(start="2026-12-19 00:00:00", end="2026-12-19 23:59:59")
+    assert csv_text.startswith("\ufeff") and "时间,来源,类型,用户名,IP,端口,风险级别,判定原因,详情" in csv_text
+    # 范围跨天：缺口日期补零，按天连续
+    span = sec.stats("2026-12-17 00:00:00", "2026-12-19 23:59:59")
+    assert len(span["daily"]) == 3 and span["daily"][0]["total"] == 0 and span["daily"][-1]["total"] == st["total"]
+    # 告警汇总
+    alerts = sec.recent_alerts("2026-12-19 00:00:00", "2026-12-19 23:59:59")
+    assert alerts["count"] == st["abnormal_success"] and alerts["events"]
+
+    # ---- 告警邮件与频率 ----
+    # 关闭期间游标已推进，重新开启后只通知开启之后新产生的异常成功登录
+    db.set_settings({"security_alert_mail": "1", "security_alert_frequency": "immediate"})
+    add("2026-12-19 15:01:00", "ssh", "success", "root", "192.0.2.77", "SSH password 成功")
+    add("2026-12-19 15:01:10", "ssh", "success", "ubuntu", "198.51.100.60", "SSH publickey 成功")
+    with mock.patch.object(mailer_mod, "_deliver", return_value=(True, "已发送至 ops@example.com")) as sent:
+        out = sec.maybe_send_alerts(db.get_all_settings(), now=now)
+    assert out["sent"] and sent.called and out["count"] == 2
+    subject = sent.call_args[0][1]
+    body = sent.call_args[0][2]
+    assert "异常登录成功告警" in subject and "192.0.2.77" in body and "非可信来源" in body
+    with mock.patch.object(mailer_mod, "_deliver", return_value=(True, "ok")) as sent_again:
+        assert not sec.maybe_send_alerts(db.get_all_settings(), now=now)["sent"]
+        assert not sent_again.called, "已通知的事件不应重复发送"
+    # 30 分钟合并：窗口内暂不发送，窗口过后合并成 1 封
+    add("2026-12-19 15:02:00", "web", "success", "admin", "192.0.2.100", "管理后台登录成功")
+    db.set_settings({"security_alert_frequency": "30m"})
+    with mock.patch.object(mailer_mod, "_deliver", return_value=(True, "ok")) as throttled:
+        pending = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 15, 5, 0))
+    assert not pending["sent"] and "合并窗口" in pending["message"] and not throttled.called
+    with mock.patch.object(mailer_mod, "_deliver", return_value=(True, "ok")) as merged:
+        delivered = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 15, 40, 0))
+    assert delivered["sent"] and merged.called and delivered["count"] == 1
+    # 邮件发送失败不推进游标，下次会重试
+    add("2026-12-19 15:50:00", "ssh", "success", "root", "192.0.2.101", "SSH password 成功")
+    db.set_settings({"security_alert_frequency": "immediate"})
+    with mock.patch.object(mailer_mod, "_deliver", return_value=(False, "SMTP 连接失败")):
+        failed = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 15, 50, 10))
+    assert not failed["sent"] and "SMTP 连接失败" in failed["message"]
+    with mock.patch.object(mailer_mod, "_deliver", return_value=(True, "ok")) as retry:
+        assert sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 15, 51, 0))["sent"]
+        assert retry.called
+    # 关闭告警邮件：不发送，游标推进
+    add("2026-12-19 15:52:00", "ssh", "success", "root", "192.0.2.102", "SSH password 成功")
+    db.set_settings({"security_alert_mail": "0"})
+    with mock.patch.object(mailer_mod, "_deliver", side_effect=AssertionError("开关关闭不应发信")):
+        off = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 15, 52, 5))
+    assert not off["sent"] and "未开启" in off["message"]
+
+    # ---- 管理后台登录记录 ----
+    db.set_settings({"security_enabled": "1", "security_alert_mail": "0", "security_trusted_ips": "127.0.0.1/8"})
+    ok_event = sec.record_web_login("admin", True, "127.0.0.1")
+    assert ok_event and ok_event["source"] == "web" and ok_event["severity"] == "normal"
+    bad_event = sec.record_web_login("admin", False, "127.0.0.1")
+    assert bad_event and bad_event["event_type"] == "failure" and bad_event["severity"] == "abnormal"
+
+    # ---- 页面路由 ----
+    db.create_admin("admin", "sec-test-123")
+    web_module.app.config["TESTING"] = True
+    client = web_module.app.test_client()
+    with client.session_transaction() as sess:
+        sess["logged_in"] = True
+        sess["csrf_token"] = "sec-csrf"
+    html = client.get("/security").get_data(as_text=True)
+    assert "安全监测" in html and "time-range" not in html
+    assert "近 1 天" in html and "近 90 天" in html and 'type="date"' in html
+    assert "sec-alert" in html and "异常成功登录" in html
+    assert 'action="/security/collect"' in html and 'id="security-settings-form"' in html
+    assert html.count('form="security-settings-form"') == 1 and "save-bar" in html
+    for path in (
+        "/security?range=1d", "/security?range=1w", "/security?range=1m", "/security?range=1q",
+        "/security?range=custom&start=2026-12-01&end=2026-12-19", "/security?range=custom&start=bad&end=2026-12-19",
+        "/security?range=bad&sev=weird&src=weird&typ=weird&page=-3",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, path
+    export = client.get("/security/export?range=1q&sev=malicious")
+    assert export.status_code == 200 and export.data.startswith(b"\xef\xbb\xbf")
+    assert "attachment" in export.headers.get("Content-Disposition", "")
+    # 设置保存：复选框缺省显式置 0；非法频率回落默认值
+    response = client.post(
+        "/security/settings",
+        data={"csrf_token": "sec-csrf", "security_alert_frequency": "hourly",
+              "security_trusted_ips": "203.0.113.0/24\n198.51.100.0/24", "security_enabled": "1", "_next": "/security?range=1w"},
+    )
+    assert response.status_code == 302 and response.headers["Location"].endswith("/security?range=1w")
+    assert db.get_setting("security_alert_mail") == "0"
+    assert db.get_setting("security_alert_frequency") == "hourly"
+    assert "198.51.100.0/24" in db.get_setting("security_trusted_ips")
+    client.post("/security/settings", data={"csrf_token": "sec-csrf", "security_alert_frequency": "bogus"})
+    assert db.get_setting("security_alert_frequency") == "immediate"
+    # 立即采集路由：汇总提示并回到原页
+    with mock.patch.object(
+        web_module.secmon, "collect",
+        return_value={"enabled": True, "files": ["auth.log"], "new": 2, "abnormal_success": 1,
+                      "malicious": 0, "alert_message": ""},
+    ):
+        response = client.post("/security/collect", data={"csrf_token": "sec-csrf", "_next": "/security?range=1w"})
+    assert response.status_code == 302 and response.headers["Location"].endswith("/security?range=1w")
+    with mock.patch.object(
+        web_module.secmon, "collect",
+        return_value={"enabled": False, "files": [], "new": 0, "abnormal_success": 0, "malicious": 0, "alert_message": ""},
+    ):
+        response = client.post("/security/collect", data={"csrf_token": "sec-csrf"}, follow_redirects=True)
+    assert "安全监测采集已关闭" in response.get_data(as_text=True)
+    # 越权访问与 CSRF
+    anon = web_module.app.test_client()
+    assert anon.get("/security").status_code == 302 and anon.get("/security").headers["Location"].endswith("/login")
+    assert anon.post("/security/collect", data={"csrf_token": "x"}).status_code in (302, 400)
+
+    # 安全监测修复回归与上面共用同一线程，避免邮件模块打桩互相干扰
+    case_security_fixes(root)
+
+
+def case_security_fixes(root: Path) -> None:
+    """安全监测修复回归：设置隔离、并发告警、失败重试、回环信任、轮转重读、保存跳转、采集警告。"""
+    import html as html_module
+    import json
+    import re
+    import time
+    from datetime import datetime
+
+    from app import security as sec
+    from app import web as web_module
+
+    path = root / "monitor.db"
+
+    def clear_events() -> None:
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM login_events")
+        db.set_state("security_alert_cursor", "0")
+        db.set_state("security_alert_baseline", "")
+        db.set_state("security_alert_last_at", "")
+        db.set_state("security_cursors", "")
+
+    def add_event(ts: str, ip: str, username: str = "root") -> dict:
+        with db.get_conn() as conn:
+            return sec._ingest_one(
+                conn,
+                {
+                    "ts": ts, "source": "ssh", "event_type": "success", "username": username,
+                    "ip": ip, "port": 22, "is_invalid": 0, "detail": "SSH password 成功",
+                },
+                [], ts,
+            )
+
+    empty_f2b = root / "empty-fail2ban.log"
+    empty_f2b.write_text("", encoding="utf-8")
+
+    # ---- 1) 保存「系统设置」不应清掉安全监测开关 ----
+    if not db.has_admin():
+        db.create_admin("admin", "SecFix12345")
+    db.set_settings({
+        "simulate": "1",
+        "mail_enabled": "1",
+        "write_port": "1",
+        "security_enabled": "1",
+        "security_alert_mail": "1",
+        "jail_config_path": str(root / "jail.d" / "zz-dynamic-ip.local"),
+    })
+    web_module.app.config["TESTING"] = True
+    client = web_module.app.test_client()
+    with client.session_transaction() as sess:
+        sess["logged_in"] = True
+        sess["csrf_token"] = "fix-csrf"
+    resp = client.post(
+        "/settings",
+        data={
+            "csrf_token": "fix-csrf", "_settings_form": "1",
+            "simulate": "1", "write_port": "1", "mail_enabled": "1", "fixed_ips": "",
+        },
+    )
+    assert resp.status_code == 302
+    assert db.get_setting("security_enabled") == "1" and db.get_setting("security_alert_mail") == "1"
+    # 系统设置页自己的复选框仍随完整表单归零
+    client.post("/settings", data={"csrf_token": "fix-csrf", "_settings_form": "1", "simulate": "1"})
+    assert db.get_setting("write_port") == "0" and db.get_setting("mail_enabled") == "0"
+    assert db.get_setting("security_enabled") == "1" and db.get_setting("security_alert_mail") == "1"
+
+    # ---- 2) 并发触发只发送一封告警邮件 ----
+    clear_events()
+    db.set_settings({
+        "security_enabled": "1", "security_alert_mail": "1", "security_alert_frequency": "immediate",
+    })
+    now = datetime(2026, 12, 19, 12, 0, 0)
+    add_event("2026-12-19 11:59:00", "192.0.2.61")
+    delivered_events: list[list[dict]] = []
+
+    def slow_send(settings, events):
+        time.sleep(0.25)
+        delivered_events.append(list(events))
+        return True, "ok"
+
+    barrier = threading.Barrier(2)
+    results: list[dict] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        db.use_database(path)
+        try:
+            barrier.wait(timeout=5)
+            results.append(sec.maybe_send_alerts(db.get_all_settings(), now=now))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            db.use_database(None)
+
+    with mock.patch.object(mailer_mod, "send_security_alert_mail", side_effect=slow_send):
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+    assert not errors, errors
+    assert len(delivered_events) == 1, "并发触发时只应发送一封告警邮件"
+    assert sum(1 for item in results if item.get("sent")) == 1
+
+    # ---- 3) 首次评估仍过滤 24h 前历史；失败重试超过 24h 不被丢弃 ----
+    clear_events()
+    add_event("2026-12-16 10:00:00", "192.0.2.62")  # 历史日志（超过 24 小时）
+    add_event("2026-12-19 10:00:00", "192.0.2.63")  # 近期异常成功登录
+    sent_batches: list[list[dict]] = []
+
+    def capture_send(settings, events):
+        sent_batches.append(list(events))
+        return True, "ok"
+
+    with mock.patch.object(mailer_mod, "send_security_alert_mail", side_effect=capture_send):
+        out = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 10, 0, 5))
+    assert out["sent"] and out["count"] == 1
+    assert [item["ip"] for item in sent_batches[0]] == ["192.0.2.63"], "首次评估只通知 24 小时内的异常成功"
+
+    clear_events()
+    add_event("2026-12-19 10:00:00", "192.0.2.64")
+    with mock.patch.object(mailer_mod, "send_security_alert_mail", return_value=(False, "SMTP 超时")):
+        failed = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 19, 10, 0, 5))
+    assert not failed["sent"] and "SMTP 超时" in failed["message"]
+    assert db.get_state("security_alert_baseline") == "1"
+    with mock.patch.object(mailer_mod, "send_security_alert_mail", return_value=(True, "ok")) as retry_send:
+        retried = sec.maybe_send_alerts(db.get_all_settings(), now=datetime(2026, 12, 21, 10, 0, 5))
+    assert retried["sent"] and retried["count"] == 1 and retry_send.called, "超过 24 小时仍应重试待发告警"
+
+    # ---- 4) 回环地址始终可信，不依赖配置或白名单 ----
+    clear_events()
+    db.set_settings({"security_enabled": "1", "security_alert_mail": "0", "security_trusted_ips": ""})
+    db.set_state("current_ignore", "")
+    nets = sec.trusted_networks(db.get_all_settings())
+    assert sec.ip_trusted("127.0.0.1", nets) and sec.ip_trusted("::1", nets)
+    assert not sec.ip_trusted("192.0.2.1", nets)
+    assert len(sec.parse_networks("192.0.2.0/24 198.51.100.0/24\n# 注释\n10.0.0.0/8,172.16.0.0/12")) == 4
+    loop_ok = sec.record_web_login("admin", True, "127.0.0.1")
+    assert loop_ok and loop_ok["severity"] == "normal"
+
+    # ---- 5) copytruncate：inode 不变但文件头变化且新文件更长时从头重读 ----
+    clear_events()
+    rotate_file = root / "rotate-auth.log"
+    rotate_file.write_text(
+        "Dec 19 09:00:00 srv sshd[1]: Failed password for root from 192.0.2.41 port 1001 ssh2\n"
+        "Dec 19 09:01:00 srv sshd[1]: Accepted password for root from 203.0.113.41 port 1002 ssh2\n",
+        encoding="utf-8",
+    )
+    db.set_settings({
+        "security_enabled": "1", "security_alert_mail": "0",
+        "security_auth_log": str(rotate_file), "security_fail2ban_log": str(empty_f2b),
+        "security_trusted_ips": "203.0.113.0/24",
+    })
+    now_conf = datetime(2026, 12, 19, 12, 30, 0)
+    first = sec.collect(db.get_all_settings(), now=now_conf)
+    assert first["new"] == 2 and not first["warnings"]
+    old_state = json.loads(db.get_state("security_cursors"))
+    old_entry = dict(old_state[str(rotate_file)])
+    old_offset = int(old_entry["offset"])
+    rotate_file.write_text(
+        "Dec 19 10:00:00 srv sshd[1]: Failed password for root from 198.51.100.71 port 2001 ssh2\n"
+        "Dec 19 10:00:05 srv sshd[1]: Failed password for root from 198.51.100.71 port 2002 ssh2\n"
+        "Dec 19 10:00:10 srv sshd[1]: Failed password for root from 198.51.100.71 port 2003 ssh2\n",
+        encoding="utf-8",
+    )
+    new_stat = os.stat(rotate_file)
+    assert new_stat.st_size > old_offset
+    # 强制游标 inode 与当前文件一致，模拟 inode 不变的 copytruncate 轮转
+    old_entry["id"] = f"{new_stat.st_dev}:{new_stat.st_ino}"
+    old_state[str(rotate_file)] = old_entry
+    db.set_state("security_cursors", json.dumps(old_state))
+    second = sec.collect(db.get_all_settings(), now=now_conf)
+    assert second["new"] == 3, "copytruncate 后文件头变化应从文件开头重读"
+    assert {item["port"] for item in second["events"]} == {2001, 2002, 2003}
+    # 正常追加仍然只读新增行
+    with rotate_file.open("a", encoding="utf-8") as handle:
+        handle.write("Dec 19 10:01:00 srv sshd[1]: Failed password for root from 198.51.100.72 port 2004 ssh2\n")
+    third = sec.collect(db.get_all_settings(), now=now_conf)
+    assert third["new"] == 1 and third["events"][0]["port"] == 2004
+
+    # ---- 6) 保存安全监测设置后保留当前时间范围与筛选条件 ----
+    query = "range=custom&start=2026-12-01&end=2026-12-10&sev=malicious&src=ssh&typ=failure&q=abc"
+    html = client.get(f"/security?{query}").get_data(as_text=True)
+    match = re.search(r'id="security-settings-form".*?name="_next" value="([^"]*)"', html, re.S)
+    assert match, "设置表单应携带当前页面地址"
+    escaped_next = match.group(1)
+    assert "range=custom" in escaped_next and "sev=malicious" in escaped_next
+    assert "src=ssh" in escaped_next and "typ=failure" in escaped_next and "q=abc" in escaped_next
+    next_url = html_module.unescape(escaped_next)
+    resp = client.post(
+        "/security/settings",
+        data={
+            "csrf_token": "fix-csrf", "security_enabled": "1", "security_alert_mail": "0",
+            "security_alert_frequency": "hourly", "security_trusted_ips": "",
+            "security_auth_log": "", "security_fail2ban_log": "", "_next": next_url,
+        },
+    )
+    assert resp.status_code == 302 and resp.headers["Location"].endswith(next_url)
+
+    # ---- 7) 日志路径错误或权限不足时给出警告，不再静默漏采 ----
+    clear_events()
+    bad_auth = root / "missing-auth.log"
+    f2b_ok = root / "ok-fail2ban.log"
+    f2b_ok.write_text(
+        "2026-12-19 12:10:00,123 fail2ban.actions [1]: NOTICE  [sshd] Ban 198.51.100.88\n",
+        encoding="utf-8",
+    )
+    db.set_settings({
+        "security_enabled": "1", "security_alert_mail": "0",
+        "security_auth_log": str(bad_auth), "security_fail2ban_log": str(f2b_ok),
+    })
+    out = sec.collect(db.get_all_settings(), now=now_conf)
+    assert out["new"] == 1 and out["files"] == [str(f2b_ok)]
+    assert any("不存在或不可读" in item and str(bad_auth) in item for item in out["warnings"])
+    # 配置了不存在的 fail2ban 日志同样告警
+    db.set_settings({"security_auth_log": str(rotate_file), "security_fail2ban_log": str(root / "missing-f2b.log")})
+    out_f2b = sec.collect(db.get_all_settings(), now=now_conf)
+    assert any("fail2ban 日志不存在或不可读" in item for item in out_f2b["warnings"])
+    # 文件存在但无读取权限
+    perm_file = root / "locked-auth.log"
+    perm_file.write_text(
+        "Dec 19 12:20:00 srv sshd[1]: Failed password for root from 198.51.100.89 port 2222 ssh2\n",
+        encoding="utf-8",
+    )
+    db.set_settings({"security_auth_log": str(perm_file), "security_fail2ban_log": str(empty_f2b)})
+    with mock.patch.object(sec, "_open_log", side_effect=PermissionError(13, "Permission denied")):
+        denied = sec.collect(db.get_all_settings(), now=now_conf)
+    assert denied["new"] == 0
+    assert any("无法读取日志文件" in item and str(perm_file) in item for item in denied["warnings"])
+    # 页面提示包含警告信息（有文件但读取失败 / 无任何日志文件）
+    with mock.patch.object(
+        web_module.secmon,
+        "collect",
+        return_value={
+            "enabled": True, "files": [str(perm_file)], "new": 0, "abnormal_success": 0,
+            "malicious": 0, "alert_message": "", "warnings": ["无法读取日志文件：权限不足"],
+        },
+    ):
+        page = client.post(
+            "/security/collect", data={"csrf_token": "fix-csrf", "_next": "/security?range=1w"},
+            follow_redirects=True,
+        ).get_data(as_text=True)
+    assert "警告" in page and "无法读取日志文件：权限不足" in page
+    with mock.patch.object(
+        web_module.secmon,
+        "collect",
+        return_value={
+            "enabled": True, "files": [], "new": 0, "abnormal_success": 0, "malicious": 0,
+            "alert_message": "未找到 SSH 登录日志或 fail2ban 日志",
+            "warnings": ["系统登录日志不存在或不可读：/bad/example.log"],
+        },
+    ):
+        page = client.post(
+            "/security/collect", data={"csrf_token": "fix-csrf"}, follow_redirects=True
+        ).get_data(as_text=True)
+    assert "未找到 SSH 登录日志" in page and "系统登录日志不存在或不可读" in page
+
+    case_security_low_fixes(root)
+
+
+def case_security_low_fixes(root: Path) -> None:
+    """低风险边界回归：非法网段警告、IPv4-mapped、CSV 注入、跨度/未来日期、
+    web 同秒去重隔离、无日志仍补发告警、Web 采集异步检查告警。"""
+    import ipaddress
+    from datetime import datetime
+    from typing import Any
+
+    from app import security as sec
+    from app import web as web_module
+
+    # 告警邮件默认关闭，需用户主动开启
+    assert db.DEFAULT_SETTINGS["security_alert_mail"] == "0"
+
+    # 非法可信网段给出警告，合法项仍生效
+    warnings: list[str] = []
+    nets = sec.parse_networks("192.0.2.0/24 bad-net 198.51.100.0/24", warnings)
+    assert len(nets) == 2 and any("bad-net" in item for item in warnings)
+
+    # IPv4-mapped IPv6 归一化成 IPv4，并能命中 IPv4 可信网段
+    ev = sec.parse_auth_line(
+        "Dec 19 14:20:00 srv sshd[1]: Accepted password for root from ::ffff:192.0.2.5 port 22 ssh2",
+        datetime(2026, 12, 19, 15, 0, 0),
+    )
+    assert ev and ev["ip"] == "192.0.2.5"
+    assert sec.ip_trusted("::ffff:192.0.2.5", [ipaddress.ip_network("192.0.2.0/24")])
+    assert sec._clean_ip("[::ffff:198.51.100.7]") == "198.51.100.7"
+
+    # CSV 公式注入：制表符/回车/换行开头同样加前缀
+    assert sec._csv_safe("\t=cmd") == "'\t=cmd"
+    assert sec._csv_safe("\rcmd") == "'\rcmd"
+    assert sec._csv_safe("\ncmd") == "'\ncmd"
+    assert sec._csv_safe("=1+1") == "'=1+1"
+    assert sec._csv_safe("normal") == "normal"
+
+    # 日期跨度含首尾最多 366 天，未来日期夹到当天
+    period = web_module._security_range(
+        {"range": "custom", "start": "2024-12-01", "end": "2026-12-01"}
+    )
+    assert period["days"] == 366
+    start_d = datetime.strptime(period["start"], "%Y-%m-%d").date()
+    end_d = datetime.strptime(period["end"], "%Y-%m-%d").date()
+    assert (end_d - start_d).days == 365
+    today = datetime.now().date()
+    future = web_module._security_range(
+        {"range": "custom", "start": "2099-01-01", "end": "2099-12-31"}
+    )
+    assert future["end"] == today.isoformat() and future["start"] == today.isoformat()
+    assert future["days"] == 1
+    mixed = web_module._security_range(
+        {"range": "custom", "start": "2026-01-01", "end": "2099-12-31"}
+    )
+    assert mixed["end"] == today.isoformat()
+    st = sec.stats("2024-12-01 00:00:00", "2026-12-01 23:59:59")
+    assert len(st["daily"]) == 366
+
+    # 同秒多条管理后台登录事件不被唯一索引吞掉；SSH 仍保持去重
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM login_events")
+    db.set_state("security_alert_cursor", "0")
+    db.set_state("security_alert_baseline", "")
+    db.set_state("security_alert_last_at", "")
+    nets = sec.trusted_networks(db.get_all_settings())
+    same = {
+        "ts": "2026-12-19 16:00:00", "source": "web", "event_type": "failure",
+        "username": "admin", "ip": "192.0.2.200", "port": 0, "is_invalid": 0,
+        "detail": "管理后台登录失败",
+    }
+    # 旧库不带 WHERE 的唯一索引在 init_db 时迁移为排除 web 的部分索引
+    with db.get_conn() as conn:
+        conn.execute("DROP INDEX idx_login_events_uniq")
+        conn.execute(
+            "CREATE UNIQUE INDEX idx_login_events_uniq ON login_events"
+            "(source, ts, event_type, username, ip, port, detail)"
+        )
+    db.init_db()
+    with db.get_conn() as conn:
+        sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_login_events_uniq'"
+        ).fetchone()
+        assert "WHERE source != 'web'" in (sql_row["sql"] or "")
+        first_web = sec._ingest_one(conn, dict(same), nets, same["ts"])
+        second_web = sec._ingest_one(conn, dict(same), nets, same["ts"])
+    assert first_web and second_web and first_web["id"] != second_web["id"], "同秒 Web 登录事件应各自入库"
+    ssh_same = dict(same, source="ssh", detail="SSH password 失败")
+    with db.get_conn() as conn:
+        ssh_first = sec._ingest_one(conn, dict(ssh_same), nets, ssh_same["ts"])
+        ssh_second = sec._ingest_one(conn, dict(ssh_same), nets, ssh_same["ts"])
+    assert ssh_first and ssh_second is None, "SSH 日志重读仍应按唯一索引去重"
+
+    # 采集提示：非法可信网段进入 warnings，IPv4-mapped 来源按可信处理
+    ok_auth = root / "lowfix-auth.log"
+    ok_f2b = root / "lowfix-f2b.log"
+    ok_auth.write_text(
+        "Dec 19 16:10:00 srv sshd[1]: Accepted password for root from ::ffff:192.0.2.5 port 22 ssh2\n",
+        encoding="utf-8",
+    )
+    ok_f2b.write_text("", encoding="utf-8")
+    db.set_settings({
+        "security_enabled": "1", "security_alert_mail": "0",
+        "security_trusted_ips": "192.0.2.0/24 not-a-cidr",
+        "security_auth_log": str(ok_auth), "security_fail2ban_log": str(ok_f2b),
+    })
+    collected = sec.collect(db.get_all_settings(), now=datetime(2026, 12, 19, 16, 30, 0))
+    assert any("not-a-cidr" in item for item in collected["warnings"])
+    assert collected["new"] == 1 and collected["events"][0]["ip"] == "192.0.2.5"
+    assert collected["events"][0]["severity"] == "normal"
+
+    # 没有任何日志文件时也检查并补发待通知告警
+    with db.get_conn() as conn:
+        conn.execute("DELETE FROM login_events")
+    db.set_state("security_alert_cursor", "0")
+    db.set_state("security_alert_baseline", "")
+    db.set_state("security_alert_last_at", "")
+    abnormal = {
+        "ts": "2026-12-19 16:40:00", "source": "ssh", "event_type": "success",
+        "username": "root", "ip": "192.0.2.210", "port": 22, "is_invalid": 0,
+        "detail": "SSH password 成功",
+    }
+    with db.get_conn() as conn:
+        sec._ingest_one(conn, abnormal, [], abnormal["ts"])
+    db.set_settings({
+        "security_enabled": "1", "security_alert_mail": "1",
+        "security_alert_frequency": "immediate",
+        "security_auth_log": str(root / "no-such-auth.log"),
+        "security_fail2ban_log": str(root / "no-such-f2b.log"),
+    })
+    with mock.patch.object(mailer_mod, "send_security_alert_mail", return_value=(True, "ok")) as no_files_send:
+        no_sources = sec.collect(db.get_all_settings(), now=datetime(2026, 12, 19, 16, 45, 0))
+    assert no_sources["files"] == [] and no_sources["source_message"]
+    assert no_files_send.called and no_sources["alert_sent"], "无日志文件时也应补发待通知告警"
+
+    # Web「立即采集」异步检查告警，不在请求线程里同步发信
+    web_module.app.config["TESTING"] = True
+    client = web_module.app.test_client()
+    with client.session_transaction() as sess:
+        sess["logged_in"] = True
+        sess["csrf_token"] = "fix-csrf"
+    captured: dict[str, Any] = {}
+    real_collect = web_module.secmon.collect
+
+    def spy_collect(settings, **kwargs):
+        captured.update(kwargs)
+        return real_collect(settings, **kwargs)
+
+    db.set_settings({"security_alert_mail": "1"})
+    with mock.patch.object(web_module.secmon, "collect", side_effect=spy_collect), \
+         mock.patch.object(web_module.secmon, "notify_async") as async_spy, \
+         mock.patch.object(mailer_mod, "send_security_alert_mail", side_effect=AssertionError("不应同步发信")):
+        resp = client.post(
+            "/security/collect",
+            data={"csrf_token": "fix-csrf", "_next": "/security?range=1w"},
+        )
+    assert resp.status_code == 302
+    assert captured.get("send_alerts") is False
+    assert async_spy.called
+
+
 def case_stress(root: Path) -> None:
     """多线程写同一个数据库文件，验证锁与日志限额。"""
     path = root / "shared.db"
@@ -1002,6 +1682,7 @@ CASES = {
     "monitor": case_monitor,
     "log_limit": case_log_limit,
     "log_analysis": case_log_analysis,
+    "security": case_security,
     "stress": case_stress,
 }
 

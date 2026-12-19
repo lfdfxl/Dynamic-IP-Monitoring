@@ -20,6 +20,10 @@ SECTION_META: dict[str, dict[str, str]] = {
         "title": "监测参数",
         "desc": "守护模式下的检查间隔。",
     },
+    "security": {
+        "title": "安全监测",
+        "desc": "登录安全监测与异常成功登录告警设置。",
+    },
 }
 
 SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
@@ -203,9 +207,60 @@ SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
         "placeholder": "5",
         "help": "守护模式生效；crontab 部署以 crontab 频率为准。",
     },
+    # ---------------- 安全监测（在安全监测页底部设置） ----------------
+    "security_enabled": {
+        "section": "security",
+        "label": "启用登录安全监测",
+        "type": "checkbox",
+        "help": "每轮监测（或点击「立即采集」）时读取 SSH 登录日志、fail2ban 日志与管理后台登录记录，写入 SQLite 长期保存。",
+    },
+    "security_trusted_ips": {
+        "section": "security",
+        "label": "可信来源网段",
+        "type": "textarea",
+        "placeholder": "每行一个 IP 或 CIDR\n192.0.2.0/24\n10.0.0.0/8",
+        "help": "来自这些网段的成功登录判定为正常。当前 fail2ban 白名单地址与回环地址会自动视为可信来源，无需重复填写。",
+    },
+    "security_alert_mail": {
+        "section": "security",
+        "label": "异常成功登录时发送告警邮件",
+        "type": "checkbox",
+        "help": "默认关闭，需勾选并保存后才会发信。发现非可信来源或爆破后的成功登录时，复用「系统设置」中的 SMTP 配置发送告警；仅登录失败或封禁事件只在页面展示，不发邮件。",
+    },
+    "security_alert_frequency": {
+        "section": "security",
+        "label": "告警邮件发送频率",
+        "type": "select",
+        "choices": (
+            ("immediate", "立即发送（每次发现即发）"),
+            ("10m", "每 10 分钟合并发送"),
+            ("30m", "每 30 分钟合并发送"),
+            ("hourly", "每小时汇总发送"),
+        ),
+        "help": "选择合并发送时，窗口内的异常成功登录会在下次采集时合并成一封邮件。",
+    },
+    "security_auth_log": {
+        "section": "security",
+        "label": "系统登录日志路径",
+        "type": "text",
+        "placeholder": "留空自动探测 /var/log/auth.log 或 /var/log/secure",
+        "help": "仅支持 SSH 的 syslog 格式日志（Accepted / Failed / Invalid user）。留空时自动选择存在的 auth.log 或 secure。",
+    },
+    "security_fail2ban_log": {
+        "section": "security",
+        "label": "fail2ban 日志路径",
+        "type": "text",
+        "placeholder": "留空使用 /var/log/fail2ban.log",
+        "help": "读取其中 Ban 记录作为恶意攻击事件；文件不存在时跳过。",
+    },
 }
 
 CHECKBOX_KEYS = {key for key, spec in SETTINGS_SCHEMA.items() if spec["type"] == "checkbox"}
+# 「系统设置」页面只渲染 whitelist / mail 两个分区：保存该页时仅重置页面上
+# 实际存在的复选框，避免把安全监测等独立维护的开关悄悄清零。
+SETTINGS_PAGE_CHECKBOX_KEYS = {
+    key for key in CHECKBOX_KEYS if SETTINGS_SCHEMA[key]["section"] in ("whitelist", "mail")
+}
 
 
 def normalize_settings(

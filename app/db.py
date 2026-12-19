@@ -52,6 +52,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "host_name_mode": "fixed",        # fixed=固定名称，template=命名模板
     "host_name_fixed": "",            # 手动输入的固定名称
     "host_name_template": "{hostname} ({interface_ip})",  # 命名模板
+    # ---------------- 安全监测 ----------------
+    "security_enabled": "1",          # 1 = 每轮监测与手动采集时读取系统登录日志与 fail2ban 日志
+    "security_trusted_ips": "127.0.0.1/8\n::1/128\n10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16",
+    "security_auth_log": "",          # 留空自动探测 /var/log/auth.log 或 /var/log/secure
+    "security_fail2ban_log": "",      # 留空使用 /var/log/fail2ban.log
+    "security_alert_mail": "0",       # 1 = 异常成功登录时发送告警邮件（默认关闭，需用户主动开启）
+    "security_alert_frequency": "immediate",  # immediate / 10m / 30m / hourly
 }
 EDITABLE_KEYS = set(DEFAULT_SETTINGS)
 
@@ -67,6 +74,9 @@ LEGACY_STATE_KEYS = ("last_ip", "last_ip_change", "last_check")
 # 日志表保留的记录条数
 LOG_KEEP = 10000
 
+# 登录安全事件表保留的记录条数
+LOGIN_EVENT_KEEP = 50000
+
 MASK = "••••••"
 
 
@@ -78,6 +88,11 @@ def use_database(path: Path | None) -> None:
 
 def _db_file() -> Path:
     return getattr(_local, "db_file", None) or DB_FILE
+
+
+def current_db_file() -> Path:
+    """当前线程使用的数据库文件路径（后台线程需要沿用调用方的库时使用）。"""
+    return _db_file()
 
 
 def _now() -> str:
@@ -177,6 +192,32 @@ CREATE TABLE IF NOT EXISTS target_state (
     last_check  TEXT,
     last_error  TEXT
 );
+-- 登录安全事件：SSH / fail2ban / 管理后台登录，按风险级别分类后长期保存
+CREATE TABLE IF NOT EXISTS login_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    event_type  TEXT NOT NULL,
+    username    TEXT NOT NULL DEFAULT '',
+    ip          TEXT NOT NULL DEFAULT '',
+    port        INTEGER NOT NULL DEFAULT 0,
+    is_invalid  INTEGER NOT NULL DEFAULT 0,
+    severity    TEXT NOT NULL DEFAULT 'normal',
+    reason      TEXT NOT NULL DEFAULT '',
+    detail      TEXT NOT NULL DEFAULT '',
+    ingested_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_login_events_uniq
+    ON login_events(source, ts, event_type, username, ip, port, detail)
+    WHERE source != 'web';
+CREATE INDEX IF NOT EXISTS idx_login_events_ts ON login_events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_login_events_ip ON login_events(ip);
+CREATE INDEX IF NOT EXISTS idx_login_events_sev ON login_events(severity);
+DROP TRIGGER IF EXISTS trg_login_events_limit;
+CREATE TRIGGER trg_login_events_limit AFTER INSERT ON login_events
+BEGIN
+    DELETE FROM login_events WHERE id <= (SELECT MAX(id) - {LOGIN_EVENT_KEEP} FROM login_events);
+END;
 """
 
 
@@ -192,6 +233,7 @@ def init_db() -> None:
         _migrate_legacy(conn)
         _migrate_jail_path(conn)
         _migrate_host_ip_check_url(conn)
+        _migrate_login_events_index(conn)
         _cleanup_legacy_state(conn)
         _trim_logs(conn)
 
@@ -205,6 +247,23 @@ def _cleanup_legacy_state(conn: sqlite3.Connection) -> None:
 def _trim_logs(conn: sqlite3.Connection) -> None:
     """触发器只在插入时裁剪；这里补一次，让已超量的历史日志立刻收敛。"""
     conn.execute("DELETE FROM logs WHERE id <= (SELECT MAX(id) - ? FROM logs)", (LOG_KEEP,))
+
+
+def _migrate_login_events_index(conn: sqlite3.Connection) -> None:
+    """管理后台登录事件不参与唯一去重：同一秒多次失败/成功都是独立事件。
+
+    旧库的索引没有 WHERE 条件，IF NOT EXISTS 不会更新，需检测后重建。
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_login_events_uniq'"
+    ).fetchone()
+    if row is None or "WHERE source" in (row["sql"] or ""):
+        return
+    conn.execute("DROP INDEX idx_login_events_uniq")
+    conn.execute(
+        "CREATE UNIQUE INDEX idx_login_events_uniq ON login_events"
+        "(source, ts, event_type, username, ip, port, detail) WHERE source != 'web'"
+    )
 
 
 def _migrate_jail_path(conn: sqlite3.Connection) -> None:

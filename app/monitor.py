@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
-from . import db, dns_providers
+from . import db, dns_providers, security
 from .ddns import resolve_dns
 from .fail2ban import apply_whitelist, build_ignore_list, ipv6_settings
 from .mailer import send_update_mail
@@ -53,6 +53,11 @@ def run_once(force: bool = False) -> dict[str, Any]:
     check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     # 心跳：无论本轮结果如何都记录最近运行时间，总览页据此展示运行状态
     db.set_state("last_run_at", check_time)
+    # 登录安全监测：跟随每轮监测增量采集，失败不影响 IP 监测主流程
+    try:
+        security.collect(settings)
+    except Exception as exc:  # noqa: BLE001
+        log("WARNING", f"安全监测采集异常：{exc}")
     if not targets:
         log("ERROR", "未配置任何监测目标，跳过本轮监测")
         return {"status": "error", "message": "未配置监测目标"}

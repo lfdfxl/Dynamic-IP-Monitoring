@@ -1,0 +1,432 @@
+{% extends "base.html" %}
+{% block title %}安全监测 - 动态IP监测{% endblock %}
+{% block page_title %}安全监测{% endblock %}
+
+{% block style %}
+.sec-range{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.sec-range .range-chip{display:inline-flex;align-items:center;height:32px;padding:0 13px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-2);font-size:13px;font-weight:600;text-decoration:none;white-space:nowrap}
+.sec-range .range-chip:hover{border-color:#bfdbfe;color:var(--primary);text-decoration:none}
+.sec-range .range-chip.active{background:var(--primary);border-color:var(--primary);color:#fff}
+.sec-custom-range{display:flex;gap:6px;align-items:center;margin:0;flex-wrap:wrap}
+input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border-radius:7px;font:inherit;font-size:12.5px;color:var(--text);background:#fff}
+.sec-alert{display:flex;gap:14px;align-items:flex-start;background:linear-gradient(100deg,#fef2f2 0%,#fff 55%);border:1px solid #fca5a5;border-left:5px solid var(--danger);border-radius:var(--radius);padding:18px 20px;margin-bottom:18px;box-shadow:0 10px 30px -18px rgba(220,38,38,.45)}
+.sec-alert-icon{width:38px;height:38px;border-radius:11px;background:var(--danger);color:#fff;display:grid;place-items:center;font-size:21px;font-weight:800;flex:none;line-height:1}
+.sec-alert-body{flex:1;min-width:0}
+.sec-alert h2{margin:2px 0 6px;font-size:17px;font-weight:700;color:#b91c1c;letter-spacing:-.01em}
+.sec-alert p{margin:0;font-size:13px;color:#7f1d1d;line-height:1.7}
+.sec-ok{display:flex;gap:12px;align-items:center;background:var(--ok-soft);border:1px solid #a7f3d0;border-radius:var(--radius);padding:14px 18px;margin-bottom:18px}
+.sec-ok-dot{width:10px;height:10px;border-radius:50%;background:#10b981;box-shadow:0 0 0 4px rgba(16,185,129,.15);flex:none}
+.sec-ok b{display:block;font-size:14px;color:#047857}
+.sec-ok span{display:block;font-size:12.5px;color:#065f46;margin-top:1px;line-height:1.5}
+.sec-chart{width:100%;height:auto;display:block}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);flex-wrap:wrap;margin-top:8px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.heat{display:grid;grid-template-columns:repeat(24,1fr);gap:3px;margin-top:8px}
+.heat .h{height:26px;border-radius:3px;display:flex;align-items:center;justify-content:center;font-size:10px;background:#eef2ff;color:var(--muted)}
+.sec-bar{height:6px;border-radius:999px;background:#fee2e2;overflow:hidden;flex:1;min-width:56px}
+.sec-bar i{display:block;height:100%;background:var(--danger);border-radius:999px}
+.bar-cell{display:flex;align-items:center;gap:8px;min-width:130px}
+.bar-cell b{width:34px;text-align:right;font-variant-numeric:tabular-nums}
+.sec-criteria{list-style:none;padding:0;margin:0;display:grid;gap:8px}
+.sec-criteria li{background:var(--surface-soft);border:1px solid var(--border);border-radius:9px;padding:10px 12px;font-size:12.5px;line-height:1.65;color:var(--text-2)}
+.sec-criteria b{color:var(--text)}
+.pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:14px;font-size:13px;color:var(--muted);flex-wrap:wrap}
+.pager a,.pager span.pg{padding:4px 10px;border:1px solid var(--border);border-radius:6px;text-decoration:none;color:var(--text);background:#fff}
+.pager span.pg{background:var(--primary);color:#fff;border-color:var(--primary)}
+.pager a:hover{background:#f8fafc;text-decoration:none}
+.pager a.off{color:#cbd5e1;pointer-events:none;background:#f8fafc}
+@media (max-width:640px){.heat{grid-template-columns:repeat(12,1fr)}.sec-alert{padding:14px 14px;gap:10px}}
+{% endblock %}
+
+{% block content %}
+<div class="card filter-card">
+  <div class="filter-card-row" style="align-items:center;">
+    <div class="sec-range" role="group" aria-label="时间范围">
+      {% for key, label in range_choices %}
+      <a class="range-chip {{ 'active' if period.preset == key }}" href="{{ url_for('security_view', range=key, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None) }}">{{ label }}</a>
+      {% endfor %}
+      <form method="get" action="{{ url_for('security_view') }}" class="sec-custom-range">
+        <input type="hidden" name="range" value="custom">
+        {% if severity %}<input type="hidden" name="sev" value="{{ severity }}">{% endif %}
+        {% if source %}<input type="hidden" name="src" value="{{ source }}">{% endif %}
+        {% if event_type %}<input type="hidden" name="typ" value="{{ event_type }}">{% endif %}
+        {% if keyword %}<input type="hidden" name="q" value="{{ keyword }}">{% endif %}
+        <input type="date" name="start" value="{{ period.start }}" aria-label="开始日期">
+        <span class="muted small-text">至</span>
+        <input type="date" name="end" value="{{ period.end }}" aria-label="结束日期">
+        <button type="submit" class="secondary small">查询</button>
+      </form>
+    </div>
+    <div class="filter-actions">
+      <span class="muted small-text">当前：{{ period.label }}</span>
+      <form method="post" action="{{ url_for('security_collect') }}" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="_next" value="{{ current_path }}">
+        <button type="submit" class="secondary small">立即采集</button>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% if stats.abnormal_success %}
+<section class="sec-alert" id="sec-alert" role="alert">
+  <div class="sec-alert-icon" aria-hidden="true">!</div>
+  <div class="sec-alert-body">
+    <h2>发现 {{ stats.abnormal_success }} 起异常成功登录，请立即核查！</h2>
+    <p>异常成功登录说明认证来自非可信来源，或经历了多次失败后成功，可能存在口令泄露或主机失陷。
+      {% if s.security_alert_mail == '1' %}告警邮件已开启（{{ alert_frequency_label }}）。{% else %}告警邮件当前未开启，可在页面底部设置中启用。{% endif %}
+    </p>
+    <div class="table-wrap" style="margin-top:12px;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:158px;">时间</th>
+            <th style="width:96px;">来源</th>
+            <th style="width:96px;">用户名</th>
+            <th style="width:142px;">来源 IP</th>
+            <th style="width:72px;">级别</th>
+            <th>判定原因</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for e in stats.abnormal_success_events %}
+          <tr>
+            <td class="nowrap">{{ e.ts }}</td>
+            <td><span class="tag muted">{{ e.source_text }}</span></td>
+            <td>{{ e.username or '—' }}</td>
+            <td><span class="chip">{{ e.ip or '—' }}</span></td>
+            <td><span class="tag {{ 'err' if e.severity == 'malicious' else 'warn' }}">{{ e.severity_text }}</span></td>
+            <td>{{ e.reason }}{% if e.detail %} · {{ e.detail }}{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if stats.abnormal_success > stats.abnormal_success_events|length %}
+    <div class="hint">仅显示最近 {{ stats.abnormal_success_events|length }} 起，完整记录见下方事件明细。</div>
+    {% endif %}
+  </div>
+</section>
+{% else %}
+<section class="sec-ok" id="sec-alert">
+  <span class="sec-ok-dot" aria-hidden="true"></span>
+  <div>
+    <b>所选时间段未发现异常成功登录</b>
+    <span>成功登录均来自可信来源，且登录前 10 分钟内没有多次失败尝试。</span>
+  </div>
+</section>
+{% endif %}
+
+<div class="anchor-nav">
+  <a href="#sec-kpi">安全概览</a>
+  <a href="#sec-trend">登录趋势</a>
+  <a href="#sec-sources">攻击来源</a>
+  <a href="#sec-detail">事件明细</a>
+  <a href="#sec-rules">判定标准</a>
+  <a href="#sec-settings">监测设置</a>
+</div>
+
+<section class="card" id="sec-kpi">
+  <h2>安全概览 <span class="muted small-text" style="font-weight:500;">{{ period.label }} · 共 {{ stats.total }} 条事件</span></h2>
+  <div class="stat-grid" style="margin-bottom:0;">
+    <div class="stat-card">
+      <div class="k">登录事件</div>
+      <div class="v">{{ stats.success + stats.failure }}</div>
+      <div class="sub">成功 {{ stats.success }} · 失败 {{ stats.failure }}</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">正常登录</div>
+      <div class="v ok">{{ stats.normal_success }}</div>
+      <div class="sub">可信来源成功登录</div>
+    </div>
+    <div class="stat-card {{ 'accent-err' if stats.abnormal_success else '' }}">
+      <div class="k">异常成功登录</div>
+      <div class="v {{ 'err' if stats.abnormal_success else 'ok' }}">{{ stats.abnormal_success }}</div>
+      <div class="sub">{{ '需要立即核查' if stats.abnormal_success else '无异常成功记录' }}</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">异常登录尝试</div>
+      <div class="v {{ 'warn' if stats.abnormal_failure else '' }}">{{ stats.abnormal_failure }}</div>
+      <div class="sub">未达恶意阈值的失败尝试</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">恶意攻击事件</div>
+      <div class="v {{ 'err' if stats.malicious_count else 'ok' }}">{{ stats.malicious_count }}</div>
+      <div class="sub">爆破 / 枚举 / 封禁</div>
+    </div>
+    <div class="stat-card">
+      <div class="k">攻击来源 IP</div>
+      <div class="v {{ 'err' if stats.attack_ips else '' }}">{{ stats.attack_ips }}</div>
+      <div class="sub">封禁 {{ stats.ban }} 次 · 共 {{ stats.ip_count }} 个来源 IP</div>
+    </div>
+  </div>
+</section>
+
+<section class="card" id="sec-trend">
+  <h2>登录安全趋势（{{ period.label }}，按风险级别堆叠）</h2>
+  <svg class="sec-chart" viewBox="{{ chart.view }}" role="img" aria-label="每日登录安全事件趋势">
+    {% for y in chart.grid %}
+    <line x1="{{ chart.plot_x }}" y1="{{ y }}" x2="{{ chart.plot_right }}" y2="{{ y }}" stroke="#e5e7eb" stroke-width="1" stroke-dasharray="3 3"/>
+    {% endfor %}
+    <line x1="{{ chart.plot_x }}" y1="{{ chart.plot_bottom }}" x2="{{ chart.plot_right }}" y2="{{ chart.plot_bottom }}" stroke="#cbd5e1" stroke-width="1"/>
+    {% for bar in chart.bars %}
+    <rect x="{{ bar.x }}" y="{{ bar.y_normal }}" width="{{ bar.w }}" height="{{ bar.h_normal }}" fill="#10b981"><title>{{ bar.label }} 正常</title></rect>
+    <rect x="{{ bar.x }}" y="{{ bar.y_abnormal }}" width="{{ bar.w }}" height="{{ bar.h_abnormal }}" fill="#f59e0b"><title>{{ bar.label }} 异常</title></rect>
+    <rect x="{{ bar.x }}" y="{{ bar.y_malicious }}" width="{{ bar.w }}" height="{{ bar.h_malicious }}" fill="#dc2626"><title>{{ bar.label }} 恶意</title></rect>
+    {% if bar.show_label %}
+    <text x="{{ bar.label_x }}" y="{{ chart.plot_bottom + 14 }}" font-size="10" fill="#6b7280" text-anchor="{{ bar.label_anchor }}">{{ bar.label }}</text>
+    {% endif %}
+    {% endfor %}
+  </svg>
+  <div class="legend">
+    <span><i style="background:#10b981"></i>正常 {{ stats.normal_count }}</span>
+    <span><i style="background:#f59e0b"></i>异常 {{ stats.abnormal_count }}</span>
+    <span><i style="background:#dc2626"></i>恶意 {{ stats.malicious_count }}</span>
+  </div>
+
+  <h3>按小时分布</h3>
+  <div class="heat">
+    {% for h in chart.hours %}
+    <div class="h" style="background:rgba(220,38,38,{{ h.alpha }});{% if h.count %}color:#fff;font-weight:600;{% endif %}" title="{{ h.hour }} 时：{{ h.count }} 条">{{ h.count or '' }}</div>
+    {% endfor %}
+  </div>
+  <div class="hint">每格一个小时（0–23 时）。颜色越深、数字越大，表示该时段登录安全事件越集中。</div>
+</section>
+
+<section class="card" id="sec-sources">
+  <h2>攻击与异常来源 IP（Top 10）</h2>
+  {% if stats.top_ips %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>来源 IP</th>
+          <th style="width:160px;">失败次数</th>
+          <th style="width:72px;">成功</th>
+          <th style="width:72px;">异常</th>
+          <th style="width:72px;">恶意</th>
+          <th style="width:110px;">尝试用户名</th>
+          <th style="width:158px;">最近出现</th>
+          <th style="width:72px;">风险</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in stats.top_ips %}
+        <tr>
+          <td><span class="chip">{{ item.ip }}</span></td>
+          <td>
+            <div class="bar-cell">
+              <div class="sec-bar"><i style="width:{{ item.bar_pct }}%;"></i></div>
+              <b>{{ item.failures }}</b>
+            </div>
+          </td>
+          <td>{{ item.successes }}</td>
+          <td>{{ item.abnormal }}</td>
+          <td><strong class="{{ 'muted' if not item.malicious }}">{{ item.malicious }}</strong></td>
+          <td>{{ item.users }}</td>
+          <td class="nowrap">{{ item.last_seen }}</td>
+          <td><span class="tag {{ item.risk_cls }}">{{ item.risk_text }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty" style="margin:0;">
+    <div class="empty-icon">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.4 2.9 8.2 7 9 4.1-.8 7-4.6 7-9V6z"/></svg>
+    </div>
+    <h3>所选时间段没有登录事件</h3>
+    <p>可点击右上角「立即采集」，或在系统监测运行时自动采集 auth.log 与 fail2ban 日志。</p>
+  </div>
+  {% endif %}
+
+  {% if stats.top_users %}
+  <h3>被尝试登录最多的用户名</h3>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th style="width:200px;">用户名</th><th style="width:120px;">失败次数</th><th style="width:120px;">来源 IP 数</th></tr></thead>
+      <tbody>
+        {% for item in stats.top_users %}
+        <tr>
+          <td><span class="chip">{{ item.username }}</span></td>
+          <td><strong>{{ item.n }}</strong></td>
+          <td>{{ item.ips }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="card" id="sec-detail">
+  <h2>登录与安全事件明细（共 {{ result.total }} 条，第 {{ result.page }} / {{ result.pages }} 页）</h2>
+  <form method="get" action="{{ url_for('security_view') }}" class="filters" style="margin-bottom:14px;">
+    <input type="hidden" name="range" value="{{ period.preset }}">
+    {% if period.preset == 'custom' %}
+    <input type="hidden" name="start" value="{{ period.start }}">
+    <input type="hidden" name="end" value="{{ period.end }}">
+    {% endif %}
+    <div class="field">
+      <label for="f-sev">风险级别</label>
+      <select id="f-sev" name="sev">
+        <option value="" {% if not severity %}selected{% endif %}>全部</option>
+        <option value="normal" {% if severity == 'normal' %}selected{% endif %}>正常</option>
+        <option value="abnormal" {% if severity == 'abnormal' %}selected{% endif %}>异常</option>
+        <option value="malicious" {% if severity == 'malicious' %}selected{% endif %}>恶意</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-src">来源</label>
+      <select id="f-src" name="src">
+        <option value="" {% if not source %}selected{% endif %}>全部</option>
+        {% for key, text in source_labels.items() %}
+        <option value="{{ key }}" {% if source == key %}selected{% endif %}>{{ text }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="f-typ">类型</label>
+      <select id="f-typ" name="typ">
+        <option value="" {% if not event_type %}selected{% endif %}>全部</option>
+        {% for key, text in event_labels.items() %}
+        <option value="{{ key }}" {% if event_type == key %}selected{% endif %}>{{ text }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field grow">
+      <label for="f-q">关键字</label>
+      <input type="text" id="f-q" name="q" value="{{ keyword }}" placeholder="IP、用户名或判定原因">
+    </div>
+    <button type="submit" class="secondary">筛选</button>
+    {% if severity or source or event_type or keyword %}
+    <a class="btn ghost" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None) }}">清除筛选</a>
+    {% endif %}
+  </form>
+  <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
+    <a class="btn secondary small" download href="{{ url_for('security_export', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None) }}">导出 CSV</a>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:158px;">时间</th>
+          <th style="width:96px;">来源</th>
+          <th style="width:72px;">类型</th>
+          <th style="width:96px;">用户名</th>
+          <th style="width:142px;">IP</th>
+          <th style="width:72px;">级别</th>
+          <th>判定原因</th>
+          <th>详情</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in result.rows %}
+        <tr>
+          <td class="nowrap">{{ item.ts }}</td>
+          <td><span class="tag muted">{{ item.source_text }}</span></td>
+          <td><span class="tag {{ 'ok' if item.event_type == 'success' else ('err' if item.event_type == 'ban' else 'muted') }}">{{ item.event_text }}</span></td>
+          <td>{{ item.username or '—' }}</td>
+          <td><span class="chip">{{ item.ip or '—' }}</span>{% if item.port %}<div class="cell-sub">端口 {{ item.port }}</div>{% endif %}</td>
+          <td><span class="tag {{ 'ok' if item.severity == 'normal' else ('warn' if item.severity == 'abnormal' else 'err') }}">{{ item.severity_text }}</span></td>
+          <td>{{ item.reason }}</td>
+          <td class="muted">{{ item.detail }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="8" class="table-empty">{% if severity or source or event_type or keyword %}没有匹配当前筛选条件的事件{% else %}所选时间段暂无登录安全事件{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="pager">
+    <span>每页 {{ result.per_page }} 条，共 {{ result.total }} 条</span>
+    <a class="{{ 'off' if result.page <= 1 }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=1) }}">首页</a>
+    <a class="{{ 'off' if result.page <= 1 }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.page - 1) }}">上一页</a>
+    <span class="pg">{{ result.page }}</span>
+    <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.page + 1) }}">下一页</a>
+    <a class="{{ 'off' if result.page >= result.pages }}" href="{{ url_for('security_view', range=period.preset, start=period.start if period.preset == 'custom' else None, end=period.end if period.preset == 'custom' else None, sev=severity or None, src=source or None, typ=event_type or None, q=keyword or None, page=result.pages) }}">末页</a>
+  </div>
+</section>
+
+<section class="card" id="sec-rules">
+  <details class="fold">
+    <summary>判定标准与数据来源说明</summary>
+    <ul class="sec-criteria">
+      <li><b>数据来源：</b>SSH 登录日志（<code>auth.log</code> / <code>secure</code> 中的 Accepted、Failed、Invalid user）、fail2ban 封禁日志、管理后台登录记录，统一写入 SQLite 的 <code>login_events</code> 表，最多保留最近 {{ keep }} 条。</li>
+      <li><b>可信来源：</b>「监测设置」中的可信来源网段 + 当前 fail2ban 白名单地址 + 回环地址（127.0.0.1/8、::1/128）。</li>
+      <li><b>正常：</b>可信来源登录成功，且登录前 10 分钟内同一 IP 的失败次数少于 3 次。</li>
+      <li><b>异常：</b>登录失败但未达到下方恶意阈值；或非可信来源登录成功（<b>异常成功登录</b>，页面顶部红色告警并可选发送邮件）。</li>
+      <li><b>恶意：</b>同一 IP 10 分钟内登录失败 ≥ 5 次；或尝试 ≥ 3 个不同用户名；或无效用户名尝试 ≥ 3 次；或失败 ≥ 3 次后登录成功（疑似爆破成功）；或 fail2ban 封禁记录。</li>
+      <li><b>时间范围：</b>支持近 1 天 / 7 天 / 30 天 / 90 天快捷切换，也可选择任意起止日期（最长 366 天）进行查询、统计与 CSV 导出。</li>
+    </ul>
+  </details>
+</section>
+
+<form method="post" id="security-settings-form" action="{{ url_for('security_settings') }}" data-unsaved>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="_next" value="{{ current_path }}">
+  <section class="card" id="sec-settings">
+    <div class="section-head">
+      <span class="section-num">01</span>
+      <div>
+        <h2>安全监测设置</h2>
+        <p>控制日志采集与异常成功登录告警。告警邮件复用「系统设置」中的 SMTP 配置。</p>
+      </div>
+    </div>
+    <label class="check-card">
+      <input type="checkbox" name="security_enabled" value="1" {% if s.security_enabled == '1' %}checked{% endif %}>
+      <span>
+        <b>{{ schema.security_enabled.label }}</b>
+        {% if schema.security_enabled.help %}<small>{{ schema.security_enabled.help|safe }}</small>{% endif %}
+      </span>
+    </label>
+    <label class="check-card">
+      <input type="checkbox" name="security_alert_mail" value="1" {% if s.security_alert_mail == '1' %}checked{% endif %}>
+      <span>
+        <b>{{ schema.security_alert_mail.label }}</b>
+        {% if schema.security_alert_mail.help %}<small>{{ schema.security_alert_mail.help|safe }}</small>{% endif %}
+      </span>
+    </label>
+    <div class="row">
+      <div class="field">
+        <label for="security_alert_frequency">{{ schema.security_alert_frequency.label }}</label>
+        <select id="security_alert_frequency" name="security_alert_frequency">
+          {% for value, text in schema.security_alert_frequency.choices %}
+          <option value="{{ value }}" {% if s.security_alert_frequency == value %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+        {% if schema.security_alert_frequency.help %}<div class="hint">{{ schema.security_alert_frequency.help|safe }}</div>{% endif %}
+      </div>
+    </div>
+    <div class="field">
+      <label for="security_trusted_ips">{{ schema.security_trusted_ips.label }}</label>
+      <textarea id="security_trusted_ips" name="security_trusted_ips" placeholder="{{ schema.security_trusted_ips.placeholder }}">{{ s.security_trusted_ips }}</textarea>
+      {% if schema.security_trusted_ips.help %}<div class="hint">{{ schema.security_trusted_ips.help|safe }}</div>{% endif %}
+    </div>
+    <details class="fold" style="border-top:1px solid var(--border);padding-top:16px;">
+      <summary>日志文件路径（高级）</summary>
+      <div class="row">
+        <div class="field">
+          <label for="security_auth_log">{{ schema.security_auth_log.label }}</label>
+          <input type="text" id="security_auth_log" name="security_auth_log" value="{{ s.security_auth_log }}" placeholder="{{ schema.security_auth_log.placeholder }}">
+          {% if schema.security_auth_log.help %}<div class="hint">{{ schema.security_auth_log.help|safe }}</div>{% endif %}
+        </div>
+        <div class="field">
+          <label for="security_fail2ban_log">{{ schema.security_fail2ban_log.label }}</label>
+          <input type="text" id="security_fail2ban_log" name="security_fail2ban_log" value="{{ s.security_fail2ban_log }}" placeholder="{{ schema.security_fail2ban_log.placeholder }}">
+          {% if schema.security_fail2ban_log.help %}<div class="hint">{{ schema.security_fail2ban_log.help|safe }}</div>{% endif %}
+        </div>
+      </div>
+    </details>
+  </section>
+</form>
+
+<div class="save-bar">
+  <span class="save-state" id="save-state">所有修改已保存</span>
+  <div class="save-actions">
+    <button type="submit" form="security-settings-form">保存设置</button>
+  </div>
+</div>
+{% endblock %}

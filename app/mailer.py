@@ -285,3 +285,42 @@ def send_update_mail(
 def send_test_mail(settings: dict[str, str]) -> tuple[bool, str]:
     host = sender_info(settings)
     return _deliver(settings, f"【{SENDER_NAME}·{host}】测试邮件", test_body(host))
+
+
+_SEC_SOURCE = {"ssh": "SSH 登录", "fail2ban": "fail2ban 封禁", "web": "管理后台"}
+_SEC_SEVERITY = {"normal": "正常", "abnormal": "异常", "malicious": "恶意"}
+
+
+def build_security_subject(events: list[dict[str, Any]], host_label: str = "") -> str:
+    host = (host_label or sender_info()).strip()
+    return f"【{SENDER_NAME}·{host}】异常登录成功告警（{len(events)} 起）"
+
+
+def build_security_body(events: list[dict[str, Any]], host_label: str = "") -> str:
+    rows = "".join(
+        f"<tr><td style='{_TD}'>{_escape(item.get('ts'))}</td>"
+        f"<td>{_escape(_SEC_SOURCE.get(item.get('source', ''), item.get('source', '')))}</td>"
+        f"<td>{_escape(item.get('username'))}</td>"
+        f"<td><b style='color:#c0392b;'>{_escape(item.get('ip'))}</b></td>"
+        f"<td>{_escape(_SEC_SEVERITY.get(item.get('severity', ''), item.get('severity', '')))}</td>"
+        f"<td>{_escape(item.get('reason'))}</td>"
+        f"<td>{_escape(item.get('detail'))}</td></tr>"
+        for item in events
+    )
+    return f"""\
+<html><body style="{_STYLE}">
+  <h2 style="margin:0 0 12px;color:#b91c1c;">异常登录成功告警</h2>
+  <p style="color:#444;">检测到以下异常的成功登录，请立即核查主机是否被盗用、口令是否泄露：</p>
+  <table cellpadding="8" cellspacing="0" border="1" style="border-collapse: collapse; border-color: #ddd;">
+    <tr style="{_TD}"><th>时间</th><th>来源</th><th>用户名</th><th>来源 IP</th><th>风险</th><th>判定原因</th><th>详情</th></tr>
+    {rows}
+  </table>
+  <p style="margin-top:12px;">发信主机标识：<b>{_escape((host_label or sender_info()).strip())}</b></p>
+  <p style="color:#888; font-size:12px;">本邮件由动态 IP 监测程序自动发送，请勿直接回复。</p>
+</body></html>"""
+
+
+def send_security_alert_mail(settings: dict[str, str], events: list[dict[str, Any]]) -> tuple[bool, str]:
+    """异常成功登录告警邮件：复用 IP 变更通知的 SMTP 配置。"""
+    host = sender_info(settings)
+    return _deliver(settings, build_security_subject(events, host), build_security_body(events, host))
