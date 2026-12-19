@@ -121,6 +121,7 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
   <a href="#sec-kpi">安全概览</a>
   <a href="#sec-trend">登录趋势</a>
   <a href="#sec-sources">攻击来源</a>
+  <a href="#sec-ip-history">IP 生效记录</a>
   <a href="#sec-detail">事件明细</a>
   <a href="#sec-rules">判定标准</a>
   <a href="#sec-settings">监测设置</a>
@@ -260,6 +261,44 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
   {% endif %}
 </section>
 
+<section class="card" id="sec-ip-history">
+  <h2>IP 生效记录 <span class="muted small-text" style="font-weight:500;">当前服务器公网 IP：{{ server_public_ip or '未探测' }}</span></h2>
+  {% if ip_history %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:180px;">IP 地址</th>
+          <th style="width:130px;">用途</th>
+          <th style="width:120px;">对象</th>
+          <th style="width:168px;">生效时间</th>
+          <th style="width:168px;">失效时间</th>
+          <th>状态 / 说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in ip_history %}
+        <tr>
+          <td><span class="chip">{{ item.ip }}</span></td>
+          <td>{{ '服务器公网 IP' if item.scope == 'server' else '监测目标动态 IP' }}</td>
+          <td>{{ item.label or '—' }}</td>
+          <td class="nowrap">{{ item.effective_from }}</td>
+          <td class="nowrap">{{ item.effective_to or '—' }}</td>
+          <td>
+            <span class="tag {{ 'ok' if not item.effective_to else 'muted' }}">{{ '生效中' if not item.effective_to else '已失效' }}</span>
+            {% if item.note %}<span class="muted small-text" style="margin-left:6px;">{{ item.note }}</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">暂无记录：监测目标 IP 发生变化或探测到服务器公网 IP 后会自动写入。</p>
+  {% endif %}
+  <div class="hint">登录事件按发生时间点匹配上表中的生效区间：落在区间内的来源视为可信，不会因为 IP 后续变更而被追溯误判；区间之外仍按原有规则研判。</div>
+</section>
+
 <section class="card" id="sec-detail">
   <h2>登录与安全事件明细（共 {{ result.total }} 条，第 {{ result.page }} / {{ result.pages }} 页）</h2>
   <form method="get" action="{{ url_for('security_view') }}" class="filters" style="margin-bottom:14px;">
@@ -355,10 +394,11 @@ input[type=date]{height:32px;padding:0 8px;border:1px solid var(--border);border
     <summary>判定标准与数据来源说明</summary>
     <ul class="sec-criteria">
       <li><b>数据来源：</b>SSH 登录日志（<code>auth.log</code> / <code>secure</code> 中的 Accepted、Failed、Invalid user）、fail2ban 封禁日志、管理后台登录记录，统一写入 SQLite 的 <code>login_events</code> 表，最多保留最近 {{ keep }} 条。</li>
-      <li><b>可信来源：</b>「监测设置」中的可信来源网段 + 当前 fail2ban 白名单地址 + 回环地址（127.0.0.1/8、::1/128）。</li>
-      <li><b>正常：</b>可信来源登录成功，且登录前 10 分钟内同一 IP 的失败次数少于 3 次。</li>
-      <li><b>异常：</b>登录失败但未达到下方恶意阈值；或非可信来源登录成功（<b>异常成功登录</b>，页面顶部红色告警并可选发送邮件）。</li>
-      <li><b>恶意：</b>同一 IP 10 分钟内登录失败 ≥ 5 次；或尝试 ≥ 3 个不同用户名；或无效用户名尝试 ≥ 3 次；或失败 ≥ 3 次后登录成功（疑似爆破成功）；或 fail2ban 封禁记录。</li>
+      <li><b>可信来源：</b>「监测设置」中的可信来源网段 + 固定 IP + 当前 fail2ban 白名单地址 + 回环地址（127.0.0.1/8、::1/128），以及按事件发生时间点命中的「IP 生效记录」（监测目标历史动态 IP、服务器自身公网 IP）。IP 变更后，旧地址只在其生效时间段内被视为可信，历史登录不会被追溯误判。</li>
+      <li><b>正常：</b>可信来源的成功登录（不再因登录前失败次数 ≥ 3 被升级为恶意）。</li>
+      <li><b>异常：</b>登录失败但未达到下方恶意阈值；可信来源的登录失败（不触发恶意阈值）；或非可信来源登录成功（<b>异常成功登录</b>，页面顶部红色告警并可选发送邮件）；或可信来源被 fail2ban 封禁（提示检查白名单是否生效）。</li>
+      <li><b>恶意：</b>非可信来源同一 IP 10 分钟内登录失败 ≥ 5 次；或尝试 ≥ 3 个不同用户名；或无效用户名尝试 ≥ 3 次；或失败 ≥ 3 次后登录成功（疑似爆破成功）；或 fail2ban 封禁记录。</li>
+      <li><b>IP 生效记录：</b>每次监测到目标 IP 变化都会把地址、生效时间、失效时间写入 SQLite 的 <code>ip_history</code> 表；服务器自身公网 IP 通过外网回显服务探测后同样入库，升级时会从历史「IP 变化」日志回填。</li>
       <li><b>时间范围：</b>支持近 1 天 / 7 天 / 30 天 / 90 天快捷切换，也可选择任意起止日期（最长 366 天）进行查询、统计与 CSV 导出。</li>
     </ul>
   </details>

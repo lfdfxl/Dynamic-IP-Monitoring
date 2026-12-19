@@ -207,6 +207,21 @@ CREATE TABLE IF NOT EXISTS login_events (
     detail      TEXT NOT NULL DEFAULT '',
     ingested_at TEXT NOT NULL
 );
+-- IP 生效时间段记录：监测目标动态 IP 与服务器公网 IP 的地址、生效时间、失效时间
+CREATE TABLE IF NOT EXISTS ip_history (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip             TEXT NOT NULL,
+    scope          TEXT NOT NULL DEFAULT 'target',
+    target_id      INTEGER,
+    label          TEXT NOT NULL DEFAULT '',
+    effective_from TEXT NOT NULL,
+    effective_to   TEXT,
+    note           TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ip_history_ip ON ip_history(ip);
+CREATE INDEX IF NOT EXISTS idx_ip_history_time ON ip_history(effective_from, effective_to);
+CREATE INDEX IF NOT EXISTS idx_ip_history_scope ON ip_history(scope, effective_to);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_login_events_uniq
     ON login_events(source, ts, event_type, username, ip, port, detail)
     WHERE source != 'web';
@@ -234,6 +249,7 @@ def init_db() -> None:
         _migrate_jail_path(conn)
         _migrate_host_ip_check_url(conn)
         _migrate_login_events_index(conn)
+        _migrate_ip_history(conn)
         _cleanup_legacy_state(conn)
         _trim_logs(conn)
 
@@ -264,6 +280,130 @@ def _migrate_login_events_index(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX idx_login_events_uniq ON login_events"
         "(source, ts, event_type, username, ip, port, detail) WHERE source != 'web'"
     )
+
+
+IP_HISTORY_SCOPES = ("target", "server")
+_RE_IP_CHANGE = re.compile(
+    r"^(?:\[(?P<label>[^\]]*)\]\s*)?IP 变化\s*[：:]\s*(?P<old>.*?)\s*→\s*(?P<new>[^；;]*)(?:[；;].*)?$"
+)
+
+
+def _history_ip(value: Any) -> str:
+    """把 IP 规范化为可比较的文本；非法值返回空串。"""
+    text = str(value or "").strip()
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]
+    if not text:
+        return ""
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _split_history_ips(text: str) -> list[str]:
+    """解析日志中的 `a,b` 地址列表；`(首次)` 等占位内容返回空列表。"""
+    raw = (text or "").strip()
+    if not raw or "首次" in raw:
+        return []
+    ips: list[str] = []
+    for token in re.split(r"[\s,，]+", raw):
+        ip = _history_ip(token)
+        if ip and ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def _migrate_ip_history(conn: sqlite3.Connection) -> None:
+    """从历史「IP 变化」日志与 targets/target_state 回填 ip_history（仅在表为空时执行一次）。
+
+    区间按左闭右开 [effective_from, effective_to) 记录，effective_to 为空表示当前仍生效。
+    旧库日志被裁剪、缺少首次变化记录时，旧地址的起始时间按库里最早记录估算。
+    """
+    if conn.execute("SELECT 1 FROM ip_history LIMIT 1").fetchone():
+        return
+    created = _now()
+    row = conn.execute("SELECT MIN(ts) AS ts FROM logs").fetchone()
+    earliest_log = (row["ts"] if row and row["ts"] else "") or created
+    target_rows = conn.execute(
+        "SELECT t.id, t.label, s.ips, s.last_change FROM targets t "
+        "LEFT JOIN target_state s ON s.target_id = t.id ORDER BY t.id"
+    ).fetchall()
+    targets: dict[str, dict[str, Any]] = {}
+    for item in target_rows:
+        # 允许目标重名：同名只取第一条用于关联 target_id，区间仍按 label 回放
+        targets.setdefault(item["label"] or "", dict(item))
+
+    active: dict[str, dict[str, int]] = {}
+
+    def open_interval(label: str, target_id: int | None, ip: str, start: str, note: str) -> int:
+        cur = conn.execute(
+            "INSERT INTO ip_history(ip, scope, target_id, label, effective_from, effective_to, note, created_at) "
+            "VALUES (?, 'target', ?, ?, ?, NULL, ?, ?)",
+            (ip, target_id, label, start, note, created),
+        )
+        return int(cur.lastrowid)
+
+    def close_interval(row_id: int, at: str) -> None:
+        conn.execute(
+            "UPDATE ip_history SET effective_to = ? WHERE id = ? AND (effective_to IS NULL OR effective_to > ?)",
+            (at, row_id, at),
+        )
+
+    logs = conn.execute(
+        "SELECT ts, message FROM logs WHERE message LIKE '%IP 变化%' ORDER BY ts ASC, id ASC"
+    ).fetchall()
+    for entry in logs:
+        match = _RE_IP_CHANGE.match(entry["message"] or "")
+        if not match:
+            continue
+        ts = entry["ts"]
+        label = (match.group("label") or "").strip()
+        old_ips = _split_history_ips(match.group("old"))
+        new_ips = _split_history_ips(match.group("new"))
+        if not new_ips:
+            continue
+        target = targets.get(label)
+        target_id = target["id"] if target else None
+        slots = active.setdefault(label, {})
+        if not slots and old_ips:
+            for ip in old_ips:
+                if ip not in new_ips:
+                    slots[ip] = open_interval(
+                        label, target_id, ip, earliest_log, "历史日志回填（起始时间按最早记录估算）"
+                    )
+        for ip, row_id in list(slots.items()):
+            if ip not in new_ips:
+                close_interval(row_id, ts)
+                del slots[ip]
+        for ip in new_ips:
+            if ip not in slots:
+                slots[ip] = open_interval(label, target_id, ip, ts, "历史日志回填")
+
+    # 用目标当前状态补齐或收尾（日志被裁剪、从未记录变化的情况）
+    for label, target in targets.items():
+        target_id = target["id"]
+        try:
+            current = [_history_ip(item) for item in json.loads(target.get("ips") or "[]")]
+        except (TypeError, ValueError):
+            current = []
+        current = [ip for ip in current if ip]
+        if not current:
+            continue
+        last_change = target.get("last_change") or ""
+        slots = active.setdefault(label, {})
+        for ip, row_id in list(slots.items()):
+            if ip not in current:
+                close_interval(row_id, last_change or earliest_log)
+                del slots[ip]
+        for ip in current:
+            if ip not in slots:
+                slots[ip] = open_interval(
+                    label, target_id, ip, last_change or earliest_log, "按目标当前状态回填"
+                )
 
 
 def _migrate_jail_path(conn: sqlite3.Connection) -> None:
@@ -594,12 +734,26 @@ def save_target(values: dict[str, Any], target_id: int | None = None) -> tuple[i
 def set_target_enabled(target_id: int, enabled: bool) -> None:
     with _write_lock, get_conn() as conn:
         conn.execute("UPDATE targets SET enabled = ? WHERE id = ?", (1 if enabled else 0, target_id))
+        if not enabled:
+            # 停用后目标不再参与白名单，关闭其生效区间，避免旧地址继续被当成可信来源
+            stamp = _now()
+            conn.execute(
+                "UPDATE ip_history SET effective_to = ? WHERE scope = 'target' AND target_id = ? "
+                "AND (effective_to IS NULL OR effective_to > ?)",
+                (stamp, target_id, stamp),
+            )
 
 
 def delete_target(target_id: int) -> None:
     with _write_lock, get_conn() as conn:
         conn.execute("DELETE FROM target_state WHERE target_id = ?", (target_id,))
         conn.execute("DELETE FROM targets WHERE id = ?", (target_id,))
+        stamp = _now()
+        conn.execute(
+            "UPDATE ip_history SET effective_to = ? WHERE scope = 'target' AND target_id = ? "
+            "AND (effective_to IS NULL OR effective_to > ?)",
+            (stamp, target_id, stamp),
+        )
 
 
 # ---------------- 运行状态 ----------------
@@ -647,6 +801,139 @@ def update_target_state(
         if sets:
             args.append(target_id)
             conn.execute(f"UPDATE target_state SET {', '.join(sets)} WHERE target_id = ?", args)
+
+
+# ---------------- IP 生效历史 ----------------
+
+def apply_ip_history(
+    scope: str,
+    current_ips: list[str],
+    at: str,
+    target_id: int | None = None,
+    label: str = "",
+    note: str = "",
+    initial_from: str | None = None,
+) -> dict[str, list[str]]:
+    """按当前有效 IP 集合维护生效区间：消失的地址在 at 失效，新出现的从 at 生效。
+
+    scope='target' 按 target_id 维度维护；scope='server' 维护服务器自身公网 IP。
+    initial_from 仅在该 scope 尚无任何历史记录时作为首个区间的生效起点（首次探测回溯用）。
+    返回本次新增/失效的地址，调用方可据此重算相关登录事件。
+    """
+    scope = scope if scope in IP_HISTORY_SCOPES else "target"
+    ips: list[str] = []
+    for item in current_ips or []:
+        ip = _history_ip(item)
+        if ip and ip not in ips:
+            ips.append(ip)
+    if not ips:
+        return {"added": [], "closed": []}  # 探测/解析为空时不清空历史，避免误解封
+    with _write_lock, get_conn() as conn:
+        if scope == "target":
+            where, where_args = "scope = 'target' AND target_id = ?", [target_id]
+        else:
+            where, where_args = "scope = 'server'", []
+        rows = conn.execute(
+            f"SELECT id, ip, effective_from FROM ip_history WHERE {where} "
+            "AND (effective_to IS NULL OR effective_to > ?)",
+            (*where_args, at),
+        ).fetchall()
+        active = {row["ip"]: row for row in rows}
+        closed: list[str] = []
+        for ip, row in active.items():
+            if ip not in ips:
+                conn.execute(
+                    "UPDATE ip_history SET effective_to = ? WHERE id = ? "
+                    "AND (effective_to IS NULL OR effective_to > ?)",
+                    (at, row["id"], at),
+                )
+                closed.append(ip)
+        has_prior = (
+            conn.execute("SELECT 1 FROM ip_history WHERE scope = ? LIMIT 1", (scope,)).fetchone()
+            is not None
+        )
+        start = at
+        if initial_from and not has_prior and initial_from <= at:
+            start = initial_from
+        created = _now()
+        added: list[str] = []
+        for ip in ips:
+            if ip in active:
+                continue
+            conn.execute(
+                "INSERT INTO ip_history(ip, scope, target_id, label, effective_from, effective_to, note, created_at) "
+                "VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+                (ip, scope, target_id if scope == "target" else None, label, start, note, created),
+            )
+            added.append(ip)
+        return {"added": added, "closed": closed}
+
+
+def close_target_ip_history(target_id: int, at: str | None = None) -> None:
+    """目标被停用/删除时关闭其未失效区间，避免旧地址长期被当成可信来源。"""
+    stamp = at or _now()
+    with _write_lock, get_conn() as conn:
+        conn.execute(
+            "UPDATE ip_history SET effective_to = ? WHERE scope = 'target' AND target_id = ? "
+            "AND (effective_to IS NULL OR effective_to > ?)",
+            (stamp, target_id, stamp),
+        )
+
+
+def ip_history_covers(conn: sqlite3.Connection, ip: str, ts: str) -> bool:
+    """判断 ip 在时间点 ts 是否落在某段已记录的生效区间内（左闭右开）。"""
+    normalized = _history_ip(ip)
+    if not normalized or not ts:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM ip_history WHERE ip = ? AND effective_from <= ? "
+        "AND (effective_to IS NULL OR effective_to > ?) LIMIT 1",
+        (normalized, ts, ts),
+    ).fetchone()
+    return row is not None
+
+
+def list_ip_history(limit: int = 100, scope: str = "") -> list[dict[str, Any]]:
+    """按生效时间倒序列出 IP 生效区间记录。"""
+    clauses: list[str] = []
+    args: list[Any] = []
+    if scope in IP_HISTORY_SCOPES:
+        clauses.append("scope = ?")
+        args.append(scope)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    try:
+        size = max(1, min(int(limit or 100), 500))
+    except (TypeError, ValueError):
+        size = 100
+    rows = _fetch_all(
+        "SELECT id, ip, scope, target_id, label, effective_from, effective_to, note, created_at "
+        f"FROM ip_history{where} "
+        "ORDER BY (effective_to IS NULL) DESC, effective_from DESC, id DESC LIMIT ?",
+        (*args, size),
+    )
+    return [dict(row) for row in rows]
+
+
+def earliest_record_ts(ip: str = "") -> str:
+    """取与该 IP 相关的最早记录时间（登录事件 / 历史区间 / 日志），用于估算首次生效起点。"""
+    times: list[str] = []
+    normalized = _history_ip(ip)
+    with get_conn() as conn:
+        if normalized:
+            row = conn.execute(
+                "SELECT MIN(ts) AS ts FROM login_events WHERE ip = ?", (normalized,)
+            ).fetchone()
+            if row and row["ts"]:
+                times.append(str(row["ts"]))
+            row = conn.execute(
+                "SELECT MIN(effective_from) AS ts FROM ip_history WHERE ip = ?", (normalized,)
+            ).fetchone()
+            if row and row["ts"]:
+                times.append(str(row["ts"]))
+        row = conn.execute("SELECT MIN(ts) AS ts FROM logs").fetchone()
+        if row and row["ts"]:
+            times.append(str(row["ts"]))
+    return min(times) if times else ""
 
 
 # ---------------- 日志 ----------------

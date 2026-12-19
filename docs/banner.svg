@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" font-family="'Microsoft YaHei','PingFang SC','Segoe UI',sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="0.55" stop-color="#12203c"/>
+      <stop offset="1" stop-color="#0e2a3a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.3" fill="#38bdf8" fill-opacity="0.10"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="280" rx="22" fill="url(#bg)"/>
+  <rect width="1200" height="280" rx="22" fill="url(#dots)"/>
+  <rect x="0" y="0" width="1200" height="280" rx="22" fill="none" stroke="#38bdf8" stroke-opacity="0.18"/>
+
+  <!-- 左侧文字 -->
+  <g>
+    <rect x="62" y="52" width="212" height="30" rx="15" fill="#38bdf8" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.35"/>
+    <circle cx="82" cy="67" r="4" fill="#34d399"/>
+    <text x="96" y="72" fill="#7dd3fc" font-size="14" letter-spacing="1.5">OPEN SOURCE · SELF-HOSTED</text>
+
+    <text x="60" y="140" fill="#f8fafc" font-size="52" font-weight="700">动态 IP 白名单监测</text>
+    <text x="62" y="176" fill="url(#accent)" font-size="22" font-weight="600" letter-spacing="2">Dynamic IP Monitor</text>
+
+    <rect x="62" y="196" width="52" height="4" rx="2" fill="url(#accent)"/>
+    <text x="62" y="234" fill="#cbd5e1" font-size="18">DDNS 自动放行 · fail2ban 联动 · 登录安全监测与告警</text>
+  </g>
+
+  <!-- 右侧图形 -->
+  <g transform="translate(970,140)">
+    <circle r="150" fill="url(#glow)"/>
+    <circle r="112" fill="none" stroke="#38bdf8" stroke-opacity="0.25" stroke-width="1.5" stroke-dasharray="6 8"/>
+    <circle r="82" fill="none" stroke="#34d399" stroke-opacity="0.30" stroke-width="1.5"/>
+
+    <!-- 环绕节点 -->
+    <g fill="#0b1220" stroke="#38bdf8" stroke-width="2">
+      <circle cx="0" cy="-112" r="16"/>
+      <circle cx="97" cy="-56" r="16"/>
+      <circle cx="97" cy="56" r="16"/>
+      <circle cx="0" cy="112" r="16"/>
+      <circle cx="-97" cy="56" r="16"/>
+      <circle cx="-97" cy="-56" r="16"/>
+    </g>
+    <g fill="#7dd3fc" font-size="11" font-weight="700" text-anchor="middle">
+      <text x="0" y="-108">DNS</text>
+      <text x="97" y="-52">SSH</text>
+      <text x="97" y="60">LOG</text>
+      <text x="0" y="116">MAIL</text>
+      <text x="-97" y="60">f2b</text>
+      <text x="-97" y="-52">WEB</text>
+    </g>
+
+    <!-- 中心盾牌 -->
+    <path d="M0,-52 L40,-36 L36,14 Q30,44 0,58 Q-30,44 -36,14 L-40,-36 Z"
+          fill="#12203c" stroke="url(#accent)" stroke-width="3"/>
+    <path d="M-16,2 L-4,16 L20,-12" fill="none" stroke="#34d399" stroke-width="6"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1643,6 +1643,175 @@ def case_security_low_fixes(root: Path) -> None:
     assert async_spy.called
 
 
+def case_ip_history(root: Path) -> None:
+    """IP 生效历史：日志回填、区间维护、按时间点判定与历史误判重算修正。"""
+    from unittest import mock
+
+    from app import monitor as monitor_module
+    from app import security as sec
+    from app import web as web_module
+
+    # ---- 1) 迁移：从历史「IP 变化」日志回填目标区间 ----
+    with db.get_conn() as conn:
+        for table in ("targets", "target_state", "logs", "login_events", "ip_history", "state"):
+            conn.execute(f"DELETE FROM {table}")
+    tid, err = db.save_target(
+        {"source": "dns", "host": "home.example.com", "record_type": "A", "label": "wifi"}
+    )
+    assert tid and not err
+    t1, t2, t3 = "2026-12-01 08:00:00", "2026-12-02 08:00:00", "2026-12-03 08:00:00"
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO logs(ts, level, message) VALUES (?, 'INFO', ?)",
+            [
+                ("2026-12-01 07:00:00", "监测守护启动"),
+                (t1, "[wifi] IP 变化：192.0.2.10 → 192.0.2.20；解析"),
+                (t2, "[wifi] IP 变化：192.0.2.20 → 192.0.2.30；解析"),
+            ],
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO target_state(target_id, ips, last_change, last_check, last_error) "
+            "VALUES (?, ?, ?, ?, '')",
+            (tid, '["192.0.2.30"]', t2, t2),
+        )
+    db.init_db()
+    by_ip = {row["ip"]: row for row in db.list_ip_history(scope="target")}
+    assert set(by_ip) == {"192.0.2.10", "192.0.2.20", "192.0.2.30"}, by_ip
+    assert by_ip["192.0.2.10"]["effective_from"] == "2026-12-01 07:00:00"
+    assert by_ip["192.0.2.10"]["effective_to"] == t1
+    assert by_ip["192.0.2.20"]["effective_from"] == t1 and by_ip["192.0.2.20"]["effective_to"] == t2
+    assert by_ip["192.0.2.30"]["effective_from"] == t2 and by_ip["192.0.2.30"]["effective_to"] is None
+    assert by_ip["192.0.2.20"]["target_id"] == tid and by_ip["192.0.2.20"]["label"] == "wifi"
+
+    # 区间左闭右开：生效时刻算在区间内，失效时刻不算
+    with db.get_conn() as conn:
+        assert db.ip_history_covers(conn, "192.0.2.20", t1)
+        assert db.ip_history_covers(conn, "192.0.2.20", "2026-12-02 07:59:59")
+        assert not db.ip_history_covers(conn, "192.0.2.20", t2)
+        assert not db.ip_history_covers(conn, "192.0.2.20", "2026-12-01 07:59:59")
+        assert db.ip_history_covers(conn, "192.0.2.30", t2)
+
+    # ---- 2) 按事件时间点判定：旧 IP 在生效期内失败+成功不再误判恶意 ----
+    db.set_settings({
+        "security_enabled": "1", "security_alert_mail": "0", "security_trusted_ips": "",
+        "fixed_ips": "", "simulate": "1", "mail_enabled": "0",
+        "jail_config_path": str(root / "jail" / "zz-dynamic-ip.local"),
+    })
+    db.set_state("current_ignore", "")
+    nets = sec.trusted_networks(db.get_all_settings())
+
+    def add(ts: str, etype: str, ip: str, username: str = "root") -> dict:
+        event = {
+            "ts": ts, "source": "ssh", "event_type": etype, "username": username,
+            "ip": ip, "port": 22, "is_invalid": 0,
+            "detail": "SSH password 成功" if etype == "success" else "SSH password 失败",
+        }
+        with db.get_conn() as conn:
+            return sec._ingest_one(conn, event, nets, ts)
+
+    inside = [add(f"2026-12-01 10:0{i}:00", "failure", "192.0.2.20") for i in range(5)]
+    assert all(item["severity"] == "abnormal" and "可信来源" in item["reason"] for item in inside), inside
+    old_ok = add("2026-12-01 10:06:00", "success", "192.0.2.20")
+    assert old_ok["severity"] == "normal" and "可信来源" in old_ok["reason"], old_ok
+
+    # 区间外（IP 已失效）：仍按原规则，10 分钟内失败 3 次后成功判恶意
+    for minute in range(3):
+        add(f"2026-12-02 09:0{minute}:00", "failure", "192.0.2.20")
+    outside_ok = add("2026-12-02 09:04:00", "success", "192.0.2.20")
+    assert outside_ok["severity"] == "malicious" and "爆破成功" in outside_ok["reason"], outside_ok
+
+    # 历史误判修正：把旧 IP 区间内成功记录改成恶意后重算，应恢复为正常
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE login_events SET severity = 'malicious', reason = '10 分钟内失败 3 次后登录成功（疑似爆破成功）' "
+            "WHERE id = ?",
+            (old_ok["id"],),
+        )
+    changed = sec.reclassify_events(ips=["192.0.2.20"])
+    assert changed >= 1
+    with db.get_conn() as conn:
+        fixed = conn.execute(
+            "SELECT severity, reason FROM login_events WHERE id = ?", (old_ok["id"],)
+        ).fetchone()
+    assert fixed["severity"] == "normal" and "可信来源" in fixed["reason"], dict(fixed)
+    # 区间外的事件仍保持恶意，不被一并“洗白”
+    with db.get_conn() as conn:
+        outside_row = conn.execute(
+            "SELECT severity FROM login_events WHERE id = ?", (outside_ok["id"],)
+        ).fetchone()
+    assert outside_row["severity"] == "malicious"
+
+    # ---- 3) 运行时维护目标区间：变更、关闭、空解析保护 ----
+    change = db.apply_ip_history(
+        "target", ["192.0.2.40"], t3, target_id=tid, label="wifi", note="测试变更"
+    )
+    assert change["closed"] == ["192.0.2.30"] and change["added"] == ["192.0.2.40"], change
+    current_rows = {row["ip"]: row for row in db.list_ip_history(scope="target")}
+    assert current_rows["192.0.2.30"]["effective_to"] == t3
+    assert current_rows["192.0.2.40"]["effective_from"] == t3
+    assert current_rows["192.0.2.40"]["effective_to"] is None
+    # 空地址集合不得清空历史（解析/探测异常时防止误解封）
+    assert db.apply_ip_history("target", [], t3, target_id=tid, label="wifi") == {"added": [], "closed": []}
+    assert {row["ip"]: row for row in db.list_ip_history(scope="target")}["192.0.2.40"]["effective_to"] is None
+
+    # ---- 4) 服务器公网 IP：外网探测写入区间并修正历史误判 ----
+    server_ip = "203.0.113.57"
+    for minute in range(3):
+        add(f"2026-12-01 12:0{minute}:00", "failure", server_ip)
+    misjudged = add("2026-12-01 12:04:00", "success", server_ip)
+    assert misjudged["severity"] == "malicious" and "爆破成功" in misjudged["reason"]
+
+    with mock.patch.object(monitor_module, "public_ip", return_value=(server_ip, "")):
+        detected = monitor_module.sync_server_ip(db.get_all_settings(), "2026-12-19 12:00:00")
+    assert detected["ok"] and detected["ip"] == server_ip and detected["added"] == [server_ip], detected
+    assert db.get_state("server_public_ip") == server_ip
+    server_row = [row for row in db.list_ip_history(scope="server") if row["ip"] == server_ip][0]
+    assert server_row["effective_to"] is None and "外网探测" in server_row["note"]
+    assert server_row["effective_from"] <= "2026-12-01 12:04:00", "首次生效起点应回溯覆盖既有历史事件"
+    with db.get_conn() as conn:
+        fixed_server = conn.execute(
+            "SELECT severity, reason FROM login_events WHERE id = ?", (misjudged["id"],)
+        ).fetchone()
+    assert fixed_server["severity"] == "normal" and "可信来源" in fixed_server["reason"], dict(fixed_server)
+
+    # 服务器公网 IP 变更：旧区间关闭、新区间生效
+    new_server = "203.0.113.58"
+    with mock.patch.object(monitor_module, "public_ip", return_value=(new_server, "")):
+        changed_server = monitor_module.sync_server_ip(db.get_all_settings(), "2026-12-20 00:00:00")
+    assert changed_server["closed"] == [server_ip] and changed_server["added"] == [new_server], changed_server
+    server_rows = {row["ip"]: row for row in db.list_ip_history(scope="server")}
+    assert server_rows[server_ip]["effective_to"] == "2026-12-20 00:00:00"
+    assert server_rows[new_server]["effective_from"] == "2026-12-20 00:00:00"
+    assert server_rows[new_server]["effective_to"] is None
+
+    # 探测失败不改变既有记录、不中断监测
+    with mock.patch.object(monitor_module, "public_ip", return_value=("", "超时")):
+        failed = monitor_module.sync_server_ip(db.get_all_settings(), "2026-12-20 01:00:00")
+    assert not failed["ok"] and db.get_state("server_public_ip") == new_server
+    assert len(db.list_ip_history(scope="server")) == 2
+
+    # ---- 5) 停用目标关闭区间；run_once 自动探测服务器 IP ----
+    db.set_target_enabled(tid, False)
+    target_rows = {row["ip"]: row for row in db.list_ip_history(scope="target")}
+    assert target_rows["192.0.2.40"]["effective_to"] is not None
+    with mock.patch.object(monitor_module, "sync_server_ip") as server_spy, \
+         mock.patch.object(monitor_module.security, "collect", return_value={}):
+        result = monitor_module.run_once()
+    assert server_spy.called and result["status"] == "error"  # 无启用目标时也会记录服务器 IP
+
+    # ---- 6) 页面展示 IP 生效记录 ----
+    if not db.has_admin():
+        db.create_admin("admin", "History12345")
+    web_module.app.config["TESTING"] = True
+    client = web_module.app.test_client()
+    with client.session_transaction() as sess:
+        sess["logged_in"] = True
+        sess["csrf_token"] = "hist-csrf"
+    html = client.get("/security").get_data(as_text=True)
+    assert "sec-ip-history" in html and "IP 生效记录" in html
+    assert "192.0.2.20" in html and server_ip in html and "已失效" in html and "生效中" in html
+
+
 def case_stress(root: Path) -> None:
     """多线程写同一个数据库文件，验证锁与日志限额。"""
     path = root / "shared.db"
@@ -1683,6 +1852,7 @@ CASES = {
     "log_limit": case_log_limit,
     "log_analysis": case_log_analysis,
     "security": case_security,
+    "ip_history": case_ip_history,
     "stress": case_stress,
 }
 

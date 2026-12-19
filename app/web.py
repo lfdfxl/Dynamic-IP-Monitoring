@@ -965,6 +965,7 @@ def security_view():
     freq_label = dict(secmon.ALERT_FREQUENCIES).get(
         settings.get("security_alert_frequency", "immediate"), "立即发送（每次发现即发）"
     )
+    ip_history = db.list_ip_history(limit=100)
     return render_template(
         "security.html",
         active="security",
@@ -983,6 +984,8 @@ def security_view():
         event_labels=secmon.EVENT_LABELS,
         severity_labels=secmon.SEVERITY_LABELS,
         alert_frequency_label=freq_label,
+        ip_history=ip_history,
+        server_public_ip=db.get_state("server_public_ip", ""),
         keep=db.LOGIN_EVENT_KEEP,
     )
 

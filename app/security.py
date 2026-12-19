@@ -1,12 +1,13 @@
 """登录安全监测：采集 SSH / fail2ban / 管理后台登录日志，归类分析并在异常成功登录时告警。
 
 分类标准（10 分钟滑动窗口，失败来源含 SSH 与管理后台）：
-- 正常：可信来源成功登录，且登录前同 IP 失败次数 < 3。
-
-  可信来源 = 自定义可信网段 + 当前 fail2ban 白名单地址 + 回环地址。
-- 异常：登录失败但未达恶意阈值；或非可信来源成功登录（异常成功，需告警）。
-- 恶意：同 IP 10 分钟内失败 >= 5 次；或尝试 >= 3 个不同用户名；或无效用户名 >= 3 次；
-  或失败 >= 3 次后登录成功；或 fail2ban 封禁记录。
+- 可信来源：自定义可信网段 + 固定 IP + 当前 fail2ban 白名单地址 + 回环地址，
+  以及按事件时间点命中的 ip_history 生效区间（监测目标曾用动态 IP、服务器自身公网 IP）。
+- 正常：可信来源成功登录（不触发“失败后成功”爆破规则）；或其它非失败事件。
+- 异常：登录失败但未达恶意阈值；可信来源的登录失败（不触发恶意阈值）；或非可信来源成功登录
+  （异常成功，需告警）。
+- 恶意：非可信来源同 IP 10 分钟内失败 >= 5 次；或尝试 >= 3 个不同用户名；
+  或无效用户名 >= 3 次；或失败 >= 3 次后登录成功；或 fail2ban 封禁记录。
 """
 from __future__ import annotations
 
@@ -57,6 +58,7 @@ ALERT_FREQUENCIES = (
 )
 ALERT_INTERVAL_SECONDS = {"immediate": 0, "10m": 600, "30m": 1800, "hourly": 3600}
 ALERT_LOOKBACK_HOURS = 24  # 首次采集历史日志时，超过这个时间的事件只归档不发告警邮件
+RECLASS_STATE_KEY = "security_ip_history_reclass"  # 升级后按时间区间重算历史事件的一次性标记
 
 DEFAULT_AUTH_LOGS = ("/var/log/auth.log", "/var/log/secure")
 DEFAULT_FAIL2BAN_LOG = "/var/log/fail2ban.log"
@@ -229,15 +231,33 @@ def parse_networks(
 def trusted_networks(
     settings: dict[str, str], warnings: list[str] | None = None
 ) -> list[ipaddress._BaseNetwork]:
-    """可信来源：回环地址 + 自定义网段 + 当前 fail2ban 白名单地址。"""
+    """始终可信来源：回环地址 + 自定义网段 + 固定 IP + 当前 fail2ban 白名单地址。
+
+    动态目标 IP 与服务器公网 IP 的“历史某时刻是否可信”另由 ip_history 区间按时间点判定，
+    避免 IP 变更后追溯旧日志时把当时合法的登录误判为恶意。
+    """
     nets: list[ipaddress._BaseNetwork] = list(LOOPBACK_NETWORKS)
     nets.extend(parse_networks(settings.get("security_trusted_ips", ""), warnings))
+    nets.extend(parse_networks(settings.get("fixed_ips", ""), warnings))
     for value in (db.get_state("current_ignore", "") or "").split():
         try:
             nets.append(ipaddress.ip_network(value, strict=False))
         except ValueError:
             continue
     return nets
+
+
+def ip_history_trusted(conn: Any, ip: str, ts: str) -> bool:
+    """ip 在事件时间点 ts 是否处于 ip_history 记录的生效区间内。"""
+    return db.ip_history_covers(conn, ip, ts)
+
+
+def ip_trusted_at(
+    conn: Any, ip: str, ts: str, nets: list[ipaddress._BaseNetwork]
+) -> bool:
+    """按事件时间点判断来源是否可信：静态可信集合或该时刻生效过的历史 IP。"""
+    return ip_trusted(ip, nets) or ip_history_trusted(conn, ip, ts)
+
 
 
 def ip_trusted(ip: str, nets: list[ipaddress._BaseNetwork]) -> bool:
@@ -263,15 +283,27 @@ def _classify(
     is_invalid: int,
     nets: list[ipaddress._BaseNetwork],
 ) -> tuple[str, str]:
-    if event_type == "ban":
-        return "malicious", "fail2ban 判定为恶意并封禁"
     try:
         base = datetime.strptime(ts, FMT)
     except ValueError:
+        if event_type == "ban":
+            return "malicious", "fail2ban 判定为恶意并封禁"
         return "abnormal", "时间格式异常"
     since = (base - timedelta(minutes=WINDOW_MINUTES)).strftime(FMT)
+    # 按事件时间点判定：登录发生时该 IP 属于我方（目标历史动态 IP / 服务器公网 IP）即可信
+    trusted = ip_trusted_at(conn, ip, ts, nets)
+
+    if event_type == "ban":
+        if trusted:
+            return "abnormal", "可信来源被 fail2ban 封禁（请检查白名单是否生效）"
+        return "malicious", "fail2ban 判定为恶意并封禁"
 
     if event_type == "failure":
+        if trusted:
+            # 可信来源自身的失败不升级为恶意（不触发爆破/枚举/喷洒阈值）
+            if is_invalid:
+                return "abnormal", "可信来源无效用户名登录失败"
+            return "abnormal", "可信来源登录失败"
         row = conn.execute(
             "SELECT COUNT(*) AS n, COUNT(DISTINCT CASE WHEN username != '' THEN username END) AS users, "
             "COALESCE(SUM(is_invalid), 0) AS invalid FROM login_events "
@@ -293,6 +325,8 @@ def _classify(
         return "abnormal", "登录认证失败"
 
     if event_type == "success":
+        if trusted:
+            return "normal", "可信来源登录成功"
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM login_events "
             "WHERE event_type = 'failure' AND source IN ('ssh', 'web') AND ip = ? "
@@ -302,8 +336,6 @@ def _classify(
         prior = int(row["n"] or 0)
         if prior >= SUCCESS_FAIL_GUARD:
             return "malicious", f"{WINDOW_MINUTES} 分钟内失败 {prior} 次后登录成功（疑似爆破成功）"
-        if ip_trusted(ip, nets):
-            return "normal", "可信来源登录成功"
         return "abnormal", "非可信来源登录成功，请立即核查"
     return "normal", ""
 
@@ -347,6 +379,58 @@ def _ingest_one(
         "reason": reason,
         "detail": event.get("detail", ""),
     }
+
+
+def reclassify_events(ips: list[str] | None = None, conn: Any = None) -> int:
+    """按当前可信规则（含 ip_history 时间区间）重新研判已入库事件。
+
+    ips 为空时重算全部事件；指定时只重算这些 IP 的事件（区间新增/关闭后调用）。
+    返回分类（级别或原因）发生变化的条数。
+    """
+    settings = db.get_all_settings()
+    nets = trusted_networks(settings)
+    clauses: list[str] = []
+    args: list[Any] = []
+    if ips is not None:
+        cleaned = sorted({ip for ip in (_clean_ip(item) for item in ips) if ip})
+        if not cleaned:
+            return 0
+        clauses.append(f"ip IN ({','.join('?' * len(cleaned))})")
+        args.extend(cleaned)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (
+        "SELECT id, ts, source, event_type, username, ip, is_invalid, severity, reason "
+        f"FROM login_events{where} ORDER BY ts ASC, id ASC"
+    )
+    changed = 0
+
+    def run(active_conn: Any) -> int:
+        nonlocal changed
+        rows = active_conn.execute(sql, tuple(args)).fetchall()
+        for row in rows:
+            severity, reason = _classify(
+                active_conn,
+                int(row["id"]),
+                row["ts"],
+                row["source"],
+                row["event_type"],
+                row["username"],
+                row["ip"],
+                int(row["is_invalid"] or 0),
+                nets,
+            )
+            if severity != row["severity"] or reason != row["reason"]:
+                active_conn.execute(
+                    "UPDATE login_events SET severity = ?, reason = ? WHERE id = ?",
+                    (severity, reason, row["id"]),
+                )
+                changed += 1
+        return changed
+
+    if conn is not None:
+        return run(conn)
+    with db.get_conn() as own_conn:
+        return run(own_conn)
 
 
 def record_web_login(username: str, success: bool, ip: str) -> dict[str, Any] | None:
@@ -564,6 +648,10 @@ def collect(
     }
     if not summary["enabled"]:
         return summary
+    # 升级首次采集：按新的时间区间规则回算历史事件，修正旧动态 IP 被误判的级别
+    if db.get_state(RECLASS_STATE_KEY, "") != "1":
+        reclassify_events()
+        db.set_state(RECLASS_STATE_KEY, "1")
 
     warnings: list[str] = []
     nets = trusted_networks(settings, warnings)

@@ -9,7 +9,7 @@ from typing import Any
 from . import db, dns_providers, security
 from .ddns import resolve_dns
 from .fail2ban import apply_whitelist, build_ignore_list, ipv6_settings
-from .mailer import send_update_mail
+from .mailer import public_ip, send_update_mail
 from .probe import resolve_ipv6_source
 
 MAX_WORKERS = 8
@@ -46,6 +46,44 @@ def _resolve_target(
     return result.ips, result.note
 
 
+def sync_server_ip(settings: dict[str, str], at: str) -> dict[str, Any]:
+    """通过外网回显服务探测服务器自身公网 IPv4，并把生效区间写入 ip_history。
+
+    首次探测到某个地址时，生效起点按库里该 IP 相关的最早记录估算（服务器公网 IP 通常长期固定）；
+    地址变化时关闭旧区间、开启新区间，并按时间点重算该 IP 的登录事件级别。
+    """
+    ip, error = public_ip(settings)
+    if not ip:
+        previous_error = db.get_state("server_public_ip_error", "")
+        if error and error != previous_error:
+            log("WARNING", f"服务器公网 IP 探测失败：{error}")
+            db.set_state("server_public_ip_error", error)
+        return {"ok": False, "ip": "", "error": error, "added": [], "closed": [], "reclassified": 0}
+    if db.get_state("server_public_ip_error", ""):
+        db.set_state("server_public_ip_error", "")
+    previous = db.get_state("server_public_ip", "")
+    history = db.apply_ip_history(
+        "server",
+        [ip],
+        at,
+        note="外网探测服务器公网 IP",
+        initial_from=db.earliest_record_ts(ip) or at,
+    )
+    db.set_state("server_public_ip", ip)
+    touched = history["added"] + history["closed"]
+    reclassified = security.reclassify_events(ips=touched) if touched else 0
+    if previous != ip:
+        log("INFO", f"服务器公网 IP：{previous or '(首次探测)'} → {ip}，已记录到 IP 历史")
+    return {
+        "ok": True,
+        "ip": ip,
+        "error": "",
+        **history,
+        "reclassified": reclassified,
+        "previous": previous,
+    }
+
+
 def run_once(force: bool = False) -> dict[str, Any]:
     """执行单轮监测。force=True 时即使 IP 未变化也重新应用白名单并通知。"""
     settings = db.get_all_settings()
@@ -53,6 +91,12 @@ def run_once(force: bool = False) -> dict[str, Any]:
     check_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     # 心跳：无论本轮结果如何都记录最近运行时间，总览页据此展示运行状态
     db.set_state("last_run_at", check_time)
+    # 服务器自身公网 IP：安全监测开启时通过外网回显地址识别并记录生效区间，失败不影响主流程
+    if settings.get("security_enabled", "1") == "1":
+        try:
+            sync_server_ip(settings, check_time)
+        except Exception as exc:  # noqa: BLE001
+            log("WARNING", f"服务器公网 IP 记录异常：{exc}")
     # 登录安全监测：跟随每轮监测增量采集，失败不影响 IP 监测主流程
     try:
         security.collect(settings)
@@ -163,12 +207,29 @@ def run_once(force: bool = False) -> dict[str, Any]:
         }
 
     # 白名单成功后才提交 IP 变更，避免写入失败导致状态丢失
+    history_ips: list[str] = []
     for change in changes:
         target_id = change["target_id"]
         if target_id in resolved:
             db.update_target_state(
                 target_id, ips=resolved[target_id], changed_at=check_time, checked_at=check_time, error=""
             )
+            # 记录目标 IP 生效/失效时间，供安全监测按时间点判断可信来源
+            history = db.apply_ip_history(
+                "target",
+                resolved[target_id],
+                check_time,
+                target_id=target_id,
+                label=change["label"],
+                note="监测到目标解析变化",
+            )
+            history_ips.extend(history["added"])
+            history_ips.extend(history["closed"])
+    if history_ips:
+        try:
+            security.reclassify_events(ips=history_ips)
+        except Exception as exc:  # noqa: BLE001 分类修正失败不影响白名单与通知
+            log("WARNING", f"安全监测历史事件重算异常：{exc}")
 
     # 记录本轮结果，并标记是否只是模拟——关掉模拟后据此强制重写真实文件
     db.set_state("current_ignore", " ".join(result.get("ips", [])))
