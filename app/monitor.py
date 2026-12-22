@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from . import db, dns_providers, security
+from .access_control import MODE_BLACKLIST, MODE_WHITELIST, apply_mode, current_state, normalize_mode
 from .ddns import resolve_dns
 from .fail2ban import apply_whitelist, build_ignore_list, ipv6_settings
 from .mailer import IP_CHECK_SERVICES, public_ip, send_update_mail
@@ -191,6 +192,15 @@ def run_once(force: bool = False) -> dict[str, Any]:
     )
 
     if not changes and not whitelist_changed and not force:
+        # 白名单模式自愈：IP 未变但 nftables 表可能因重启/flush 丢失，静默补装
+        if normalize_mode(settings.get("access_mode")) == MODE_WHITELIST:
+            state = current_state()
+            if not state.get("installed"):
+                healed = apply_mode(settings, expected_ignore)
+                log(
+                    "INFO" if healed.get("ok") else "WARNING",
+                    f"白名单规则缺失，已尝试自动恢复：{healed['detail']}",
+                )
         log("INFO", f"所有目标 IP 未变化（共 {len(all_ips)} 个地址），跳过白名单更新", write_db=False)
         return {"status": "unchanged", "ips": all_ips, "changes": [], "message": "IP 未变化"}
 
@@ -224,6 +234,25 @@ def run_once(force: bool = False) -> dict[str, Any]:
             "whitelist": result,
             "changes": changes,
         }
+
+    # 访问控制模式：白名单模式下每轮重放 nftables 规则（规则重启后不持久，需自愈跟随 IP）
+    # 黑名单模式不在此处调用，清理动作由设置页切换时显式执行
+    access_result: dict[str, object] = {"mode": MODE_BLACKLIST, "ok": True, "detail": "跳过（黑名单模式）"}
+    if normalize_mode(settings.get("access_mode")) == MODE_WHITELIST:
+        access_result = apply_mode(settings, result.get("ips", []))
+        alevel = "INFO" if access_result.get("ok") else "WARNING"
+        log(alevel, f"nftables 访问控制：{access_result['detail']}")
+        # nftables 应用失败同样不推进 IP 状态，下一轮重试
+        if not access_result.get("ok"):
+            for change in changes:
+                db.update_target_state(change["target_id"], checked_at=check_time, error=str(access_result["detail"]))
+            return {
+                "status": "error",
+                "message": str(access_result["detail"]),
+                "whitelist": result,
+                "access_control": access_result,
+                "changes": changes,
+            }
 
     # 白名单成功后才提交 IP 变更，避免写入失败导致状态丢失
     history_ips: list[str] = []
@@ -272,6 +301,7 @@ def run_once(force: bool = False) -> dict[str, Any]:
         "changes": changes,
         "errors": errors,
         "whitelist": result,
+        "access_control": access_result,
         "message": f"{len(changes)} 个目标变更，{len(all_ips)} 个地址",
         "check_time": check_time,
     }

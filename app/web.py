@@ -19,6 +19,7 @@ from flask import (
 )
 
 from . import db, security as secmon
+from .access_control import MODE_BLACKLIST, MODE_WHITELIST, apply_mode, current_state, normalize_mode, split_addresses
 from .crypto import DATA_DIR
 from .dns_providers import PROVIDERS
 from .fail2ban import apply_whitelist
@@ -546,6 +547,7 @@ def account_delete(account_id: int):
 @login_required
 def settings():
     if request.method == "POST":
+        previous_mode = normalize_mode(db.get_setting("access_mode"))
         # 只更新表单实际提交的字段，避免缺字段时把其它配置清空
         submitted = {
             key: request.form[key]
@@ -581,6 +583,24 @@ def settings():
         if not result.get("ok"):
             flash(f"设置已保存，但白名单文件未写入：{result['detail']}", "error")
             return redirect(url_for("settings"))
+
+        # 访问控制模式：切到白名单时若白名单为空（除回环外）则拒绝切换，防止锁死 SSH
+        target_mode = normalize_mode(current.get("access_mode"))
+        v4, v6 = split_addresses(result.get("ips", []))
+        if target_mode == MODE_WHITELIST and previous_mode != MODE_WHITELIST and not v4 and not v6:
+            db.set_settings({"access_mode": MODE_BLACKLIST})
+            current["access_mode"] = MODE_BLACKLIST
+            flash(
+                "白名单为空（除回环外），已拒绝切换到白名单模式以免锁死 SSH；"
+                "请先配置监测目标或固定 IP 白名单后再切换。",
+                "error",
+            )
+        # 应用访问控制规则（白名单模式装表、黑名单模式清理表）
+        access = apply_mode(current, result.get("ips", []))
+        alevel = "INFO" if access.get("ok") else "WARNING"
+        db.add_log(alevel, f"访问控制模式：{access['detail']}")
+        if not access.get("ok"):
+            flash(f"设置已保存，但访问控制规则未生效：{access['detail']}", "error")
         flash("设置已保存（敏感信息加密存储）", "success")
         return redirect(_next_url(url_for("settings")))
 
@@ -595,6 +615,7 @@ def settings():
         identity=host_identity_preview(current),
         schema=SETTINGS_SCHEMA,
         sections=SECTION_META,
+        access_state=current_state(),
     )
 
 

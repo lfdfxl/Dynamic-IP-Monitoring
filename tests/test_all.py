@@ -559,6 +559,150 @@ def case_fail2ban(root: Path) -> None:
     assert db.DEFAULT_SETTINGS["jail_config_path"].endswith("zz-dynamic-ip.local")
 
 
+def case_access_control(root: Path) -> None:
+    """访问控制模式：模式校验、nft 规则渲染、空名单拒绝、simulate 与 Web 切换校验。"""
+    from app import access_control as ac
+    from app.access_control import (
+        MODE_BLACKLIST,
+        MODE_WHITELIST,
+        apply_mode,
+        current_state,
+        normalize_mode,
+        render_nft_table,
+        split_addresses,
+    )
+
+    # 模式校验：未知值一律回退黑名单（安全侧）
+    assert normalize_mode("whitelist") == MODE_WHITELIST
+    assert normalize_mode(" BLACKLIST ") == MODE_BLACKLIST
+    assert normalize_mode("bogus") == MODE_BLACKLIST
+    assert normalize_mode(None) == MODE_BLACKLIST
+
+    # 地址拆分：IPv4 / IPv6 分组，回环剔除，去重保序，非法值忽略
+    v4, v6 = split_addresses(
+        ["127.0.0.0/8", "::1/128", "198.51.100.1", "198.51.100.1", "2001:db8::/64", "bad", "10.0.0.0/8"]
+    )
+    assert v4 == ["198.51.100.1/32", "10.0.0.0/8"], v4
+    assert v6 == ["2001:db8::/64"], v6
+    assert split_addresses("") == ([], [])
+    assert split_addresses(["127.0.0.1"]) == ([], [])  # 只有回环视为空
+
+    # 规则渲染：iif lo 放行、v4/v6 set、dport drop、优先级 -100，纯函数不碰系统
+    script = render_nft_table(["198.51.100.1/32"], ["2001:db8::/64"], "12200")
+    assert "add table inet dim_whitelist" in script
+    assert "flush table inet dim_whitelist" in script
+    assert "type filter hook input priority -100; policy accept" in script
+    assert 'iif "lo" accept' in script
+    assert "198.51.100.1/32" in script and "2001:db8::/64" in script
+    assert "tcp dport 12200 ip saddr @allowed_v4 accept" in script
+    assert "tcp dport 12200 ip6 saddr @allowed_v6 accept" in script
+    assert "tcp dport 12200 drop" in script
+    assert "add element" in script
+    # 空 set 不渲染 add element，但 drop 规则仍在
+    script_empty = render_nft_table([], [], "22")
+    assert "add element" not in script_empty and "tcp dport 22 drop" in script_empty
+    for bad_port in ("", "abc", "0", "70000"):
+        try:
+            render_nft_table([], [], bad_port)
+            raise AssertionError(f"非法端口应报错: {bad_port}")
+        except ValueError:
+            pass
+
+    # 端口解析：优先设置项，留空走探测（mock 掉避免依赖本机 sshd）
+    assert ac.resolve_port({"ssh_port": "12200"}) == ("12200", "设置项 ssh_port")
+    with mock.patch.object(ac, "detect_sshd_port", return_value=("2222", "mock")):
+        assert ac.resolve_port({"ssh_port": ""})[0] == "2222"
+
+    # 黑名单模式：simulate 不执行任何命令
+    with mock.patch.object(ac, "_run_nft", return_value=(True, "")) as run:
+        r = apply_mode({"access_mode": MODE_BLACKLIST, "simulate": "1"}, ["198.51.100.1"])
+        assert r["ok"] and r["mode"] == MODE_BLACKLIST
+        run.assert_not_called()
+    # 黑名单模式：表不存在时视为成功，不删表
+    with mock.patch.object(ac, "_table_exists", return_value=False), mock.patch.object(
+        ac, "_run_nft", return_value=(True, "")
+    ) as run:
+        r = apply_mode({"access_mode": MODE_BLACKLIST, "simulate": "0"}, ["198.51.100.1"])
+        assert r["ok"] and not r["applied"]
+        run.assert_not_called()
+    # 黑名单模式：表存在则删除
+    with mock.patch.object(ac, "_table_exists", return_value=True), mock.patch.object(
+        ac, "_run_nft", return_value=(True, "ok")
+    ) as run:
+        r = apply_mode({"access_mode": MODE_BLACKLIST, "simulate": "0"}, ["198.51.100.1"])
+        assert r["ok"] and r["applied"] and "删除" in str(r["detail"])
+        assert run.call_args[0][0][:2] == ["delete", "table"]
+
+    # 白名单模式：simulate 生成规则但不执行 nft
+    with mock.patch.object(ac, "_run_nft", return_value=(True, "")) as run:
+        r = apply_mode(
+            {"access_mode": MODE_WHITELIST, "simulate": "1", "ssh_port": "12200"},
+            ["198.51.100.1", "2001:db8::1"],
+        )
+        assert r["ok"] and r["simulated"] and not r["applied"]
+        assert r["v4_count"] == 1 and r["v6_count"] == 1 and r["port"] == "12200"
+        run.assert_not_called()
+    # 白名单模式：只有回环（视为空名单）必须拒绝，防止锁死
+    with mock.patch.object(ac, "_run_nft", return_value=(True, "")):
+        r = apply_mode(
+            {"access_mode": MODE_WHITELIST, "simulate": "0", "ssh_port": "12200"},
+            ["127.0.0.1", "::1"],
+        )
+        assert not r["ok"] and "拒绝" in str(r["detail"])
+        r = apply_mode(
+            {"access_mode": MODE_WHITELIST, "simulate": "0", "ssh_port": "12200"},
+            [],
+        )
+        assert not r["ok"] and "空" in str(r["detail"])
+    # 白名单模式：端口无法确定时拒绝
+    with mock.patch.object(ac, "resolve_port", return_value=("", "")):
+        r = apply_mode(
+            {"access_mode": MODE_WHITELIST, "simulate": "0"}, ["198.51.100.1"]
+        )
+        assert not r["ok"] and "端口" in str(r["detail"])
+    # 白名单模式：真实应用走 nft -c 校验后 nft -f 加载
+    with mock.patch.object(ac, "_nft_binary", return_value="/usr/sbin/nft"), mock.patch.object(
+        ac, "_run_nft", side_effect=[(True, "check ok"), (True, "load ok")]
+    ) as run:
+        r = apply_mode(
+            {"access_mode": MODE_WHITELIST, "simulate": "0", "ssh_port": "12200"},
+            ["198.51.100.1"],
+        )
+        assert r["ok"] and r["applied"]
+        assert run.call_count == 2
+        assert run.call_args_list[0][0][0][:2] == ["-c", "-f"]
+        assert run.call_args_list[1][0][0][:1] == ["-f"]
+
+    # current_state：表存在时解析 set 元素数量
+    listing = """table inet dim_whitelist {
+    set allowed_v4 {
+        type ipv4_addr
+        elements = { 198.51.100.1, 10.0.0.0/8 }
+    }
+    set allowed_v6 {
+        type ipv6_addr
+        elements = { 2001:db8::/64 }
+    }
+}
+"""
+    with mock.patch.object(ac, "_nft_binary", return_value="/usr/sbin/nft"), mock.patch.object(
+        ac, "_run_nft", return_value=(True, listing)
+    ):
+        state = current_state()
+        assert state["installed"] and state["v4_count"] == 2 and state["v6_count"] == 1
+    with mock.patch.object(ac, "_nft_binary", return_value=""), mock.patch.object(
+        ac, "_run_nft", return_value=(False, "no table")
+    ):
+        state = current_state()
+        assert not state["installed"]
+
+    # schema 与默认值：access_mode 在白名单分区、默认黑名单、选项合法
+    assert db.DEFAULT_SETTINGS["access_mode"] == MODE_BLACKLIST
+    assert SETTINGS_SCHEMA["access_mode"]["section"] == "whitelist"
+    assert [c[0] for c in SETTINGS_SCHEMA["access_mode"]["choices"]] == [MODE_BLACKLIST, MODE_WHITELIST]
+    assert db.get_setting("access_mode") == MODE_BLACKLIST  # init_db 已补齐新键
+
+
 def case_ipv6_probe(root: Path) -> None:
     from app import probe
 
@@ -726,10 +870,11 @@ def case_web_flow(root: Path) -> None:
         assert client.get("/probe/ipv6").status_code == 302  # 独立请求，不提交设置
     assert db.get_setting("ipv6_mode") == "exact"
 
-    # 设置页只保留两个分区；监测间隔迁至监测页、密码迁至用户菜单
+    # 设置页：访问控制卡在顶部 + 两个功能分区；监测间隔迁至监测页、密码迁至用户菜单
     html = client.get("/settings").get_data(as_text=True)
-    assert 'id="sec-whitelist"' in html and 'id="sec-mail"' in html
-    assert html.count('class="section-num"') == 2
+    assert 'id="sec-access"' in html and 'id="sec-whitelist"' in html and 'id="sec-mail"' in html
+    assert html.count('class="section-num"') == 3
+    assert 'name="access_mode"' in html and "nftables 白名单表" in html
     assert 'name="interval_minutes"' not in html and 'name="current_password"' not in html
     assert "监测间隔在「监测」页工具条调整" in html
     assert "高级设置（jail 名称、配置文件路径与模拟模式）" in html
@@ -804,6 +949,27 @@ def case_web_flow(root: Path) -> None:
     assert r.headers["Location"].endswith("/logs")
     r = client.post("/settings", data={"csrf_token": csrf(), "_next": "//evil.example"})
     assert r.headers["Location"].endswith("/settings")
+
+    # 访问控制：切白名单但白名单为空时拒绝切换并回退，防止锁死 SSH
+    db.set_settings({"fixed_ips": "", "access_mode": "blacklist", "simulate": "1"})
+    from app import web as web_module
+
+    with mock.patch.object(web_module, "apply_mode", return_value={"ok": True, "detail": "mock"}) as am:
+        r = client.post(
+            "/settings",
+            data={"csrf_token": csrf(), "access_mode": "whitelist"},
+            follow_redirects=True,
+        )
+        assert "拒绝切换到白名单模式" in r.get_data(as_text=True)
+        assert db.get_setting("access_mode") == "blacklist"
+        assert am.called
+    # 白名单非空时允许切换（模拟模式下不碰系统）
+    db.set_settings({"fixed_ips": "198.51.100.8", "access_mode": "blacklist"})
+    with mock.patch.object(web_module, "apply_mode", return_value={"ok": True, "detail": "mock"}) as am:
+        client.post("/settings", data={"csrf_token": csrf(), "access_mode": "whitelist"})
+        assert db.get_setting("access_mode") == "whitelist"
+        assert am.called
+    db.set_settings({"access_mode": "blacklist", "fixed_ips": ""})
 
     # 用户菜单里的修改密码页面
     overview = client.get("/overview").get_data(as_text=True)
@@ -1893,6 +2059,7 @@ CASES = {
     "mailer": case_mailer,
     "settings_schema": case_settings_schema,
     "fail2ban": case_fail2ban,
+    "access_control": case_access_control,
     "ipv6_probe": case_ipv6_probe,
     "web_flow": case_web_flow,
     "monitor": case_monitor,

@@ -87,6 +87,20 @@ SETTINGS_SCHEMA: dict[str, dict[str, Any]] = {
         "advanced": True,
         "help": "必须为绝对路径，由程序自动生成，重启后依然生效。jail.d 下的文件按文件名排序读取，后面的覆盖前面的，所以默认用 <code>zz-</code> 开头，避免被同目录的 <code>sshd.local</code> 之类盖掉。",
     },
+    "access_mode": {
+        "section": "whitelist",
+        "label": "访问控制模式",
+        "type": "select",
+        "choices": (
+            ("blacklist", "黑名单模式 — 只封禁异常 IP（默认，推荐）"),
+            ("whitelist", "白名单模式 — 只放行白名单 IP 访问 SSH"),
+        ),
+        "help": (
+            "黑名单模式沿用 fail2ban 封禁异常来源，白名单外的 IP 仍可尝试连接。"
+            "白名单模式用 nftables 独立表只放行「固定 IP + 监测目标当前 IP」，其余来源直接拒绝；"
+            "IP 变化后有约 5 分钟同步空窗，且你当前公网 IP 必须在白名单内，否则连 SSH 隧道都建不起来。"
+        ),
+    },
     "simulate": {
         "section": "whitelist",
         "label": "模拟模式（不写 fail2ban 配置、不执行命令）",

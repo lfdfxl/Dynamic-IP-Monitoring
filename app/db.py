@@ -36,6 +36,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ssh_port": "",
     "write_port": "0",               # 1 = 将 port 写入 jail 配置
     "simulate": "0",                 # 1 = 模拟模式，不执行 fail2ban 命令
+    # 访问控制模式：blacklist=仅 fail2ban 封禁异常 IP；whitelist=nftables 只放行白名单访问 SSH
+    "access_mode": "blacklist",
     "mail_enabled": "1",
     "mail_preset": "qq",
     "smtp_host": "smtp.qq.com",

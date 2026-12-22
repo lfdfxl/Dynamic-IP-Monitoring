@@ -4,11 +4,12 @@
 {% block content %}
 <div class="page-head">
   <div class="page-head-main">
-    <p style="margin:0;">按功能分为两个分区。监测间隔在「监测」页工具条调整，管理员密码在右上角用户菜单修改。</p>
+    <p style="margin:0;">顶部选择访问控制模式，下方是白名单与邮件两个分区。监测间隔在「监测」页工具条调整，管理员密码在右上角用户菜单修改。</p>
   </div>
 </div>
 
 <div class="anchor-nav">
+  <a href="#sec-access">访问控制模式</a>
   <a href="#sec-whitelist">{{ sections.whitelist.title }}</a>
   <a href="#sec-mail">{{ sections.mail.title }}</a>
 </div>
@@ -17,6 +18,42 @@
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="_settings_form" value="1">
   <input type="hidden" name="_next" value="">
+
+  <section class="card" id="sec-access">
+    <div class="section-head">
+      <span class="section-num">00</span>
+      <div>
+        <h2>访问控制模式</h2>
+        <p>两种模式互斥，只能选一种运行。切换后立即生效，并随设置一起保存。</p>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="field">
+        <label for="access_mode">{{ schema.access_mode.label }}</label>
+        <select id="access_mode" name="access_mode">
+          {% for value, text in schema.access_mode.choices %}
+          <option value="{{ value }}" {% if s.access_mode == value %}selected{% endif %}>{{ text }}</option>
+          {% endfor %}
+        </select>
+        {% if schema.access_mode.help %}<div class="hint">{{ schema.access_mode.help|safe }}</div>{% endif %}
+      </div>
+      <div class="field">
+        <label>当前规则状态</label>
+        <div class="panel" style="margin:0;">
+          <div><span class="k">nftables 白名单表</span><span class="v">{{ '已加载' if access_state.installed else '未加载' }}</span></div>
+          <div><span class="k">表内地址</span><span class="v">IPv4 {{ access_state.v4_count }} 条 · IPv6 {{ access_state.v6_count }} 条</span></div>
+          <div class="hint" style="display:block;margin-top:6px;">{{ access_state.detail }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="advice warn" id="access-warning">
+      <b>切换到白名单模式前请确认：</b>你当前公网 IP 必须在白名单内（来自监测目标解析结果或下方固定 IP），
+      否则保存后将无法建立 SSH 隧道。IP 变化后有约 5 分钟同步空窗。
+      万一被锁在门外，可用 VNC 执行 <code>bash /opt/dynamic-ip-monitor/deploy/emergency_unlock.sh</code> 一键恢复。
+    </div>
+  </section>
 
   <section class="card" id="sec-whitelist">
     <div class="section-head">
